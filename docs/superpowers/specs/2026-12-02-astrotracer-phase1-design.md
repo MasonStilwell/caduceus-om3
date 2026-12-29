@@ -1,7 +1,8 @@
 # In-camera star tracker for the OM-3: first spec (workspace, IS research, sensor-drift probe)
 
 Original design approved 2026-12-02. Revised 2026-12-02 after camera-risk review. In-camera foreground blend, combined-build plan and prior-art research added
-2026-12-02. Memory plan rewritten 2026-12-29 against Caduceus v0.42.1 (Section 1).
+2026-12-02. Memory plan rewritten 2026-12-29 against Caduceus v0.42.1 (Section 1). Phase 2's findings and corrections from
+building P0 and P1 added 2026-12-29.
 Nothing camera-tested. Build and research status is in `astro/README.md` and `astro/NOTES.md`.
 
 ## Goal
@@ -55,6 +56,8 @@ Researched 2026-12-02. Each item gives its evidence; nothing here has been check
     16 handheld High Res, 31 constant-speed drive (axis, speed) and 35 rotation drive.
   - *Unsent commands:* stock firmware has no sender for 11, 31 or 35 (only the `bc com` debug command sends them).
     LUKE ignores 11 but handles 31 and 35.
+  - *On the OM-3 the ids from 23 up are shifted* (read in 1.1, 2026-12-29): constant speed is **35** and rotation **39**.
+    11 is ignored there too. See [the notebook](../../../astro/NOTES.md), sections 2 and 3.
   - *OM-3:* its stabiliser and sub-CPU blocks are its own builds (about 50% / 40% byte-equal to the OM-1 II), so
     command ids and handlers must be checked on 1.1.
   - *Not the stabiliser:* om-emu describes the OM-1 family's "SCPU" as a power / RTC / keys processor. It also states
@@ -81,6 +84,9 @@ Researched 2026-12-02. Each item gives its evidence; nothing here has been check
     | 25 mm | 60 s | about 4 px |
     | 25 mm | 120 s | about 7.5 px |
 
+    These are for the shift and roll that fit the **whole frame** best, checked with `astro/tools/startrack.py`. That
+    fit lets the centre drift, by up to 9 px at 8 mm and 120 s. If the tracker follows the centre star instead, the
+    corners are left with about 14.6 / 29.4 px at 8 mm and 4.7 / 9.5 px at 25 mm (60 / 120 s).
   - *Effect:* corners at 8 mm move up to about 2.9× faster than the centre, so tracking sharpens the centre far
     more than the corners.
 - **Sky / foreground separation.** Desktop tools use a horizon line with a gradient band (Sequator), stars to seed
@@ -127,9 +133,10 @@ astro/
                      build_astro.py raises section 4's loaded-end word 0x60045e94 to the 2 KiB page after the
                      last byte used, never past 0x60ac8000 and never below BASE's own value
   src/probe*.s       one source file per probe
-  src/alog.s         small card log -> OM3MOD/ASTRO.TXT, using the camera-proven file calls in research/NOTES.md
-                     (fopen 0x608d4d22, fwrite 0x608d4da9, fclose 0x608d4d2b)
+  src/alog.s         small card log -> OM3MOD/ASTRO.TXT, using camera-proven file calls (fopen 0x608d4d22,
+                     fwrite 0x608d4da9, fclose 0x608d4d2b; research/notes/areas/stock-reuse.md)
   NOTES.md           this feature's lab notebook, with upstream's status words
+  tools/startrack.py star-motion maths; tools/readlog.py reads and checks ASTRO.TXT
   tools/measure.py   P2 / P3 photo analysis (offset, rotation, displacement over time, uncertainty)
   test/              the tracker's own emulator tests
 ```
@@ -155,22 +162,25 @@ astro/
 - **Firmware build only.** Combined builds start from the release's firmware build. The SD card build loads its code
   after start-up and checks its own memory windows, so it needs separate work.
 - **Shared hook sites.** In a combined build, a site Caduceus already hooks is chained rather than overwritten.
-  `build_astro.py` reads Caduceus's call from BASE, points the site at the tracker's handler and has that handler
-  call Caduceus's handler before its own work. The half-press call at 0x60415216 is such a site: P0 uses it, and
+  `build_astro.py` reads what BASE has at the site, points the site at the tracker's handler, and then goes on to
+  Caduceus's handler with every register as it was. The tracker's handler comes first, because Caduceus's does not
+  return to it: it ends the event itself. The half-press call at 0x60415216 is such a site: P0 uses it, and
   Caduceus hooks it for its own handler (`pr_hook`). A combined build also passes Caduceus's own
   `tools/test/emu_test.py` before going on the camera.
 - **Combined builds follow Caduceus releases, not `main`.** Each build's ID names both parts (for example
   "v0.41 + astro-v1"). Merge upstream into the fork; never rebase or rewrite history.
 - Logging: collect timestamped observations in a bounded memory buffer. A separate task writes `ASTRO.TXT`
   when the camera is idle. A slow, full, locked or removed card must never delay capture, stopping motion or
-  returning control to the camera. Mark a run with missing evidence inconclusive. See upstream's #85 investigation
-  in the [research notes](../../../research/NOTES.md).
+  returning control to the camera. Mark a run with missing evidence inconclusive. Upstream's debug log
+  (`firmware/src/debuglog.s`, #85) is the model. The main program runs on several CPUs with separate caches, so each CPU
+  has its own event list, in uncached memory.
 - Upstream rules kept: no OM firmware, decoded firmware or disassembly listings in the repo (they stay in
   `~/om3-work`); addresses and our own descriptions only. No push without Mason's OK.
 
 ## Section 2: finding the IS controls (phase 2)
 
-Research only. Output: a short map in `astro/NOTES.md`, every item marked static / emulator / camera.
+Research only. Output: a short map in `astro/NOTES.md`, every item marked static / emulator / camera. **Read in the
+firmware 2026-12-29; its section 1 has the short answers.** What needs the camera is still open.
 
 Questions, in priority order:
 
@@ -283,7 +293,9 @@ All four items must pass for the proposed P2 build and configuration.
 3. **Independent stop and handoff.** Identify the controller-side expiry or independent stop that still works if
    the sender stalls or misses exposure end. Cite the factory behavior supporting it and specify its maximum stop
    time. Normal completion, early end, fault or deadline must end probe commands, return ownership to factory IS
-   and disarm. If a stale target can remain active, keep P2 off the camera.
+   and disarm. If a stale target can remain active, keep P2 off the camera. **Open, 2026-12-29:** no such expiry was
+   found in the controller's program. A High Res offset (command 12) is held until the next command. P1 records
+   whether the camera's own end-of-exposure commands release it.
 4. **Arming and failure tests.** Require a valid, build-matched `OM3MOD/ASTRO.CFG` and a fresh, deliberate operator action
    for one shot. Consume the arm on the first attempt. A lingering config file, ordinary half-press, reboot or
    immediate second shot cannot re-arm it. Exercise the actual probe logic on the host or emulator with missing,
