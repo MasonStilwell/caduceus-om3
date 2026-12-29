@@ -167,6 +167,10 @@ astro/
   return to it: it ends the event itself. The half-press call at 0x60415216 is such a site: P0 uses it, and
   Caduceus hooks it for its own handler (`pr_hook`). A combined build also passes Caduceus's own
   `tools/test/emu_test.py` before going on the camera.
+- **Start-up order.** The start-up copies the sections one after another while section 1's code already runs, and the
+  tracker's code is in section 4. A hook in sections 1 to 3 therefore goes through a gate in section 1's tail, which runs only
+  the camera's own call until section 4 is marked ready. The builder refuses a build without room for its gates. The emulator
+  loads everything at once and cannot show this fault by itself; `astro/test/test_probe1.py` makes it show.
 - **Combined builds follow Caduceus releases, not `main`.** Each build's ID names both parts (for example
   "v0.41 + astro-v1"). Merge upstream into the fork; never rebase or rewrite history.
 - Logging: collect timestamped observations in a bounded memory buffer. A separate task writes `ASTRO.TXT`
