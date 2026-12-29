@@ -29,7 +29,7 @@ TASK_START = 0x60030899              # the stock sdl_task_start
 def run(cmd, env=None):
     r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env={**os.environ, **(env or {})})
     if r.returncode:
-        raise RuntimeError(f'{cmd[0]} {cmd[1]}: {(r.stderr or r.stdout)[-2000:]}')
+        raise RuntimeError(f'{cmd[0]} {cmd[1]}: {(r.stderr or r.stdout)[:2000]}')
     return r.stdout
 
 

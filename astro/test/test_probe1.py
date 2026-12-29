@@ -107,11 +107,8 @@ class Probe1(unittest.TestCase):
 
     # --- it may not change anything for the camera
 
-    def test_the_camera_sees_the_same_registers_and_stack_at_every_site(self):
-        cases = [('half', HALF), ('shut', shut(24)), ('curt', curt(0x60000)), ('step', step(0x10000040, 1)), ('send', send(12, 0x00050000)),
-                 ('reply', reply(20, 0, 7, 8, 9)), ('over', OVER), ('lover', OVER), ('pair', PAIR), ('gnd', GND)]
-        self.assertEqual({n for n, _ in cases}, set(self.r['hooks']))
-        steps = [{'key': 's1'}] + [self.enter(*c) for c in cases]
+    def same_as_stock(self, cases, before):
+        steps = before + [self.enter(*c) for c in cases]
         card = emu.card_with(self.tmp, 'ASTRO.CFG', CFG)
         ours, _, _ = emu.sites(self.image, card, self.tmp, steps, self.sym['at_writer'])
         theirs, _, _ = emu.sites(self.stock, card, self.tmp, steps)
@@ -128,6 +125,21 @@ class Probe1(unittest.TestCase):
                     return [v - low if low <= v < low + SCRATCH else v for v in regs], mem[:0x700], mem[SP + 4:]
                 self.assertEqual(seen(a), seen(b))
 
+    EVERY = [('half', HALF), ('shut', shut(24)), ('curt', curt(0x60000)), ('step', step(0x10000040, 1)), ('send', send(12, 0x00050000)),
+             ('reply', reply(20, 0, 7, 8, 9)), ('over', OVER), ('lover', OVER), ('pair', PAIR), ('gnd', GND)]
+
+    def test_the_camera_sees_the_same_registers_and_stack_at_every_site(self):
+        self.assertEqual({n for n, _ in self.EVERY}, set(self.r['hooks']))
+        self.same_as_stock(self.EVERY, [{'key': 's1'}])
+
+    def test_while_our_code_is_not_loaded_yet_the_camera_runs_its_own(self):
+        """The stabiliser's first command goes out while the start-up still copies the later sections (NOTES.md, section 7).
+        Our range is junk here, as before the copy, and section 4 is not marked ready."""
+        junk = bytes([0xa5]) * (int(self.r['loaded_to']) - ba.LO)
+        for ready in (0x1, 0x7, 0x3f7):
+            self.same_as_stock([c for c in self.EVERY if ba.HOOKS[c[0]].addr < ba.SECTION_4 and c[0] != 'half'],
+                               [{'poke': [ba.LO, junk.hex()]}, {'poke': [ba.READY, words(ready)]}])
+
     def test_no_stabiliser_command_can_be_sent_by_this_build(self):
         """Every call and jump out of our code goes to a routine on this list, and none of them is the stabiliser's."""
         listing = subprocess.run([emu.TOOLS / 'binutils/objdump', '-d', self.image.with_name('probe.elf')],
@@ -135,6 +147,7 @@ class Probe1(unittest.TestCase):
         out = {int(x, 16) for x in re.findall(r'\t(?:calls?|jmp|bra)\s+(?:0x)?([0-9a-f]{8})', listing)}
         out = {x for x in out if not ba.LO <= x < ba.HI}
         self.assertFalse(re.search(r'\t(?:calls|jmp)\s+\(a', listing), 'a jump through a register')
+        # (the gates in section 1 hold nothing but the ready test, the camera's own calls and our entries: build_astro.py)
         allowed = {0x608d4d22, 0x608d4eb7, 0x608d4da9, 0x608d4d2b, 0x60024068, 0x60075f73, 0x60075fbc, 0x60dd92e0, 0x6004da3f,
                    0x60030899, 0x60031581, 0x6007d59f}
         for h in self.r['hooks'].values():                          # the camera's own call at each site, and the way back

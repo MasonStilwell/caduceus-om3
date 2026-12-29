@@ -11,6 +11,10 @@ Nothing is written to a card. The output is OM firmware: it never goes in the re
 A probe source defines the handler of each hook site it wants (HOOKS below); the other sites stay as they are. When
 the event happens, the probe's handler runs first. Then whatever BASE had there runs: the camera's own call, or
 Caduceus's handler, which goes on to the camera's.
+
+The start-up copies section 1, 2, 3 and 4 one after another while section 1's code already runs (the stabiliser's first
+command goes out then). So a site before section 4 does not jump to our code: it jumps to a gate in section 1, which
+runs the camera's own call alone until section 4 is marked ready.
 """
 import argparse
 import hashlib
@@ -32,6 +36,11 @@ GAP_END = 0x60ad8000                 # section 4's gap, camera-proven to here (u
 END_WORD = 0x60045e94                # the start-up loader's end of section 4
 SECTION_4_END = 0x60a8f800           # ... its stock value
 PAGE = 0x800
+SECTION_4 = 0x60820000               # where it starts
+READY = 0xa32de58c                   # the start-up sets bit N-1 when section N is copied and set up
+GATE_LO, GATE_HI = 0x6031ef44, 0x6031effc    # the gates: section 1's loaded tail, free in every base (4 bytes left, as
+                                     # upstream's .ext3)
+SECTION_1_WORD, SECTION_1_END = 0x60045e84, 0x6031f000    # the start-up loader's end of section 1
 assert SECTION_4_END < LO < HI <= GAP_END
 
 BASES = {                            # sha256 of the whole package -> name
@@ -50,17 +59,19 @@ class Site:
     stock: bytes                     # the camera's own call there: cd disp16 regs frame, or dd disp32 regs frame
     handler: str                     # the probe's routine, `call HANDLER,[d2,d3,a2,a3],36`, a1 = the site's sp
     jumps: tuple = ()                # handlers known Caduceus releases jump to from here
+    never_early: str = ''            # why the site needs no gate: who calls it, and what that waits for
 
 
-def _site(addr, stock, handler, jumps=()):
-    return Site(addr, bytes.fromhex(stock), handler, jumps)
+def _site(addr, stock, *rest):
+    return Site(addr, bytes.fromhex(stock), *rest)
 
 
 # All found by reading the code; astro/NOTES.md says what is known about each. The handler sees the site's registers
 # (a1 is its sp instead). Only half, over and lover run in a task: elsewhere count on an interrupt, and do not wait.
 HOOKS = {
     # each half-press and release: a0 = the event word. Task HLS_EVENT, which the shutter waits for
-    'half': _site(0x60415216, 'cd2d01f024', 'at_half', (0x6031e93c,)),
+    'half': _site(0x60415216, 'cd2d01f024', 'at_half', (0x6031e93c,),
+                  'only section 6 calls it (0x60af1445), and that starts after the wait for sections 6 and 7 (upstream, 2026-11-17)'),
     # a command goes to the shutter driver (and others: filter on d1): d1 = command, a2 = its record, +2 the type
     'shut': _site(0x60134176, 'cd70240004', 'at_shut'),
     # the shutter driver reports: d0 = event bits, d1 = the request, +0 command, +2 type (0 light, 1 dark)
@@ -147,6 +158,40 @@ def _glue(name, site, was):
     return '\n'.join(lines) + '\n'
 
 
+def _jmp(at, to):
+    return b'\xdc' + struct.pack('<i', to - at)
+
+
+def _call(at, to, regs, frame):
+    d = to - at
+    return (b'\xcd' + struct.pack('<h', d) if -0x8000 <= d < 0x8000 else b'\xdd' + struct.pack('<i', d)) + bytes([regs, frame])
+
+
+def gates(sites):
+    """{name: (site, what runs there now, our entry)} -> (the code at GATE_LO, {name: its gate}). A gate changes no register
+    and stays inside the stock caller's frame."""
+    code = b'\xfe\x02' + struct.pack('<IB', READY, 1 << 3) + b'\xdf\x00\x04'       # btst 8,(READY); ret [],4
+    where = {}
+    for name, (site, was, entry) in sites.items():
+        if was[0] != 'call':
+            raise Refuse(f'{name}: only the camera\'s own call can be gated')
+        at = where[name] = GATE_LO + len(code)
+        code += _call(at, GATE_LO, 0, 4) + b'\xc8\x07' + _jmp(at + 7, entry)       # not ready: beq over the jmp
+        code += _call(at + 12, *was[1:])
+        code += _jmp(GATE_LO + len(code), site.addr + len(site.stock))
+    return (code if where else b''), where
+
+
+def place_gates(m, code):
+    if len(code) > GATE_HI - GATE_LO:
+        raise Refuse(f'the gates are too large: {len(code)} bytes, {GATE_HI - GATE_LO} free')
+    if struct.unpack_from('<I', m, SECTION_1_WORD - MAIN)[0] != SECTION_1_END:
+        raise Refuse('the start-up loader does not copy section 1 as we know it')
+    if set(m[GATE_LO - MAIN:GATE_HI - MAIN]) != {0xff}:
+        raise Refuse(f'the gates\' place {GATE_LO:#x} is in use in the base')
+    m[GATE_LO - MAIN:GATE_LO - MAIN + len(code)] = code
+
+
 def _run(*cmd):
     r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
     if r.returncode:
@@ -190,13 +235,16 @@ def build(base, src, build_id, out, tools):
         raise Refuse('the linked code is not where it should be')
 
     end = place(m, blob)
+    entry = {n: sym[f'at_in_{n}'] for n in used}
+    gate_code, gate = gates({n: (s, was[n], entry[n]) for n, s in used.items() if s.addr < SECTION_4 and not s.never_early})
+    if gate:
+        place_gates(m, gate_code)
     for n, s in used.items():
-        entry = sym[f'at_in_{n}']
         size = len(s.stock)
-        m[s.addr - MAIN:s.addr - MAIN + size] = b'\xdc' + struct.pack('<i', entry - s.addr) + b'\xcb' * (size - 5)
+        m[s.addr - MAIN:s.addr - MAIN + size] = _jmp(s.addr, gate.get(n, entry[n])) + b'\xcb' * (size - 5)
 
     # nothing else may differ from the base
-    mine = [(LO, LO + len(blob)), (END_WORD, END_WORD + 4)] + [(s.addr, s.addr + len(s.stock)) for s in used.values()]
+    mine = [(LO, LO + len(blob)), (END_WORD, END_WORD + 4), (GATE_LO, GATE_LO + len(gate_code))] + [(s.addr, s.addr + len(s.stock)) for s in used.values()]
     back = bytearray(m)
     for lo, hi in mine:
         back[lo - MAIN:hi - MAIN] = main['dec'][lo - MAIN:hi - MAIN]
@@ -215,7 +263,8 @@ def build(base, src, build_id, out, tools):
     (out / 'E1479999.BIN').write_bytes(pkg)
     report = dict(id=build_id, base=base_name, base_sha256=_hash(raw), source=src.name, source_sha256=_hash(src.read_bytes()),
                   code_bytes=len(blob), loaded_to=end, extra_load_bytes=end - struct.unpack_from('<I', main['dec'], END_WORD - MAIN)[0],
-                  hooks={n: dict(site=hex(used[n].addr), chained_to=hex(was[n][1])) for n in used},
+                  hooks={n: dict(site=hex(used[n].addr), chained_to=hex(was[n][1]), **({'gate': hex(gate[n])} if n in gate else {}))
+                         for n in used}, gate_bytes=len(gate_code),
                   package_sha256=_hash(pkg), main_sha256=_hash(bytes(m)),
                   symbols={k: hex(v) for k, v in sorted(sym.items()) if k.startswith(('at_', 'al_', 'p1_'))})
     (out / 'build.json').write_text(json.dumps(report, indent=1) + '\n')
@@ -238,7 +287,7 @@ def main():
     print(f"{r['id']} on {r['base']}: {r['code_bytes']} bytes at {LO:#x}, section 4 loaded to {r['loaded_to']:#x} "
           f"({r['extra_load_bytes'] // 1024} KiB more than the base)")
     for n, h in r['hooks'].items():
-        print(f"  hook {n} at {h['site']}, then {h['chained_to']}")
+        print(f"  hook {n} at {h['site']}{', gated' if 'gate' in h else ''}, then {h['chained_to']}")
     print(f"  {a.out / 'E1479999.BIN'}  sha256 {r['package_sha256']}")
     return 0
 

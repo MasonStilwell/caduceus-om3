@@ -103,7 +103,8 @@ class Builds(unittest.TestCase):
         self.assertTrue(all(a['dec'] == b['dec'] for a, b in list(zip(old, new))[1:]), 'another component changed')
         a, b = old[0]['dec'], new[0]['dec']
         end = report['loaded_to']
-        allowed = [(ba.LO, end), (ba.END_WORD, ba.END_WORD + 4)] + [(s.addr, s.addr + 5) for s in ba.HOOKS.values()]
+        site = ba.HOOKS['half'].addr                                # idle.s has this hook only, and it needs no gate
+        allowed = [(ba.LO, end), (ba.END_WORD, ba.END_WORD + 4), (site, site + 5)]
         for i in range(0, len(a), 4096):
             if a[i:i + 4096] != b[i:i + 4096]:
                 for k in range(i, min(i + 4096, len(a))):
@@ -113,7 +114,6 @@ class Builds(unittest.TestCase):
         self.assertTrue(ba.LO < end <= ba.HI and end % 0x800 == 0)
         self.assertLessEqual(end - ba.LO, 0x800)                    # nothing more than the page in use is loaded
         self.assertEqual((out / 'main.bin').read_bytes(), b)
-        site = ba.HOOKS['half'].addr
         self.assertEqual(b[site - ba.MAIN], 0xdc)                   # jmp into our range
         self.assertTrue(ba.LO <= site + u32(b, site + 1) - (1 << 32) * (u32(b, site + 1) >> 31) < end)
         return report
@@ -148,6 +148,35 @@ class Builds(unittest.TestCase):
         self.assertEqual(m[at:at + 7], b'\xdc' + struct.pack('<i', entry - site.addr) + b'\xcb\xcb')      # jmp, nop, nop
         self.assertEqual(int(r['symbols']['at_back_step'], 16), site.addr + 7)
         self.assertEqual(r['hooks'], {'step': {'site': hex(site.addr), 'chained_to': hex(site.addr + struct.unpack('<i', site.stock[1:5])[0])}})
+
+    def test_no_hook_jumps_ahead_of_the_start_up_loader(self):
+        """The loader copies section 1, 2, 3, 4 in that order while section 1's code already runs. Our code is in section 4:
+        a hook before it goes through a gate in section 1, or says in HOOKS why it is never reached that early."""
+        for base in (STOCK, RELEASE):
+            if not base.is_file():
+                continue
+            with tempfile.TemporaryDirectory() as d:
+                r = ba.build(base, ROOT / 'astro/src/probe1.s', 'astro-p1-1', Path(d) / 'out', TOOLS)
+                m = (Path(d) / 'out/main.bin').read_bytes()
+            old = oc.parse(base.read_bytes())[0]['dec']
+            self.assertEqual(u32(m, 0x60045e84), 0x6031f000)                    # what the loader copies of section 1
+            self.assertLess(ba.GATE_LO + r['gate_bytes'], 0x6031f000)
+            self.assertEqual(set(old[ba.GATE_LO - ba.MAIN:0x6031f000 - ba.MAIN]), {0xff})
+            for name, h in r['hooks'].items():
+                site = ba.HOOKS[name]
+                to = site.addr + struct.unpack_from('<i', m, site.addr - ba.MAIN + 1)[0]
+                with self.subTest(base=r['base'], site=name):
+                    if site.addr >= ba.SECTION_4 or site.never_early:
+                        self.assertTrue(ba.LO <= to < ba.HI, hex(to))
+                    else:
+                        self.assertTrue(ba.GATE_LO <= to < ba.GATE_LO + r['gate_bytes'], hex(to))
+            self.assertEqual([n for n in r['hooks'] if ba.HOOKS[n].never_early], ['half'])
+
+    def test_a_base_that_uses_the_gates_place_is_refused(self):
+        m = bytearray(oc.parse(STOCK.read_bytes())[0]['dec'])
+        m[ba.GATE_LO + 3 - ba.MAIN] = 0
+        with self.assertRaisesRegex(ba.Refuse, 'gates'):
+            ba.place_gates(m, b'\x00' * 16)
 
     def test_the_same_source_gives_the_same_package(self):
         self.assertEqual(self.built(STOCK)[0]['package_sha256'], self.built(STOCK)[0]['package_sha256'])
