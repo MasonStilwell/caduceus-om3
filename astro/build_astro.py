@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Put one tracker probe into a firmware package: BASE -> OUT/E1479999.BIN.
+
+  . ~/om3-work/env.sh
+  python3 astro/build_astro.py --base "$OM3_STOCK" --src astro/src/probe0.s --id astro-p0-1 --out ~/om3-work/astro-p0
+
+BASE is the official 1.1 file (probe builds) or a released Caduceus firmware build (combined builds, from tracker v1).
+The probe's code goes to LO..HI, a part of section 4's gap that no released build uses, at the same address in both.
+Nothing is written to a card. The output is OM firmware: it never goes in the repo.
+
+A probe source defines the handler of each hook site it wants (HOOKS below); the other sites stay as they are. When
+the event happens, the probe's handler runs first. Then whatever BASE had there runs: the camera's own call, or
+Caduceus's handler, which goes on to the camera's.
+"""
+import argparse
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'firmware'))
+from oe_container import encode, parse, wordsum  # noqa: E402
+
+MAIN = 0x60021020                    # where the main block starts in memory
+LO, HI = 0x60ab8000, 0x60ac8000      # the tracker's reservation
+GAP_END = 0x60ad8000                 # section 4's gap, camera-proven to here (upstream's GX5 probe, 2026-11-27)
+END_WORD = 0x60045e94                # the start-up loader's end of section 4
+SECTION_4_END = 0x60a8f800           # ... its stock value
+PAGE = 0x800
+assert SECTION_4_END < LO < HI <= GAP_END
+
+BASES = {                            # sha256 of the whole package -> name
+    '8c133084414533159f587bf46bfb4152714c4074312a47c8d8503e33d605696d': 'stock 1.1',
+    'b025208121577f4a5144882c9cde12dcafb7457fa5885b3518dee059f1309c0e': 'Caduceus v0.42.1',
+}
+
+
+class Refuse(Exception):
+    """The build would not be safe or would not be what it claims."""
+
+
+@dataclass(frozen=True)
+class Site:
+    addr: int
+    stock: bytes                     # the camera's own call there: cd disp16 regs frame
+    handler: str                     # the probe's routine, `call HANDLER,[d2,d3,a2,a3],36`
+    jumps: tuple = ()                # handlers known Caduceus releases jump to from here
+
+
+HOOKS = {
+    # Each half-press and release. d0 = 256 or 257, a0 = the event record. Task HLS_EVENT, which the shutter waits for.
+    'half': Site(0x60415216, bytes.fromhex('cd2d01f024'), 'at_half', (0x6031e93c,)),
+}
+
+
+def _hash(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def read_base(raw):
+    """(name, components) of a package we know byte for byte."""
+    name = BASES.get(_hash(raw))
+    if name is None:
+        raise Refuse(f'not a known base: sha256 {_hash(raw)}')
+    comps = parse(raw)
+    if not all(c['checksum_ok'] for c in comps) or comps[0]['addr'] != 0x50000000:
+        raise Refuse('the base package does not check out')
+    return name, comps
+
+
+def read_site(m, site):
+    """What runs at the site now: ('call', target, register mask, frame) or ('jmp', target)."""
+    at = site.addr - MAIN
+    now = bytes(m[at:at + 5])
+    if now == site.stock:
+        disp, regs, frame = struct.unpack('<hBB', now[1:])
+        return 'call', site.addr + disp, regs, frame
+    if now[0] == 0xdc:
+        target = (site.addr + struct.unpack('<i', now[1:])[0]) & 0xffffffff
+        if target in site.jumps:
+            return 'jmp', target
+    raise Refuse(f'hook site {site.addr:#x} holds {now.hex()}: neither the stock call nor a known Caduceus handler')
+
+
+def place(m, blob):
+    """Put the code in our range and have the loader copy just that far. Returns the new end of section 4."""
+    if len(blob) > HI - LO:
+        raise Refuse(f'the code is too large: {len(blob)} bytes, {HI - LO} reserved')
+    word = END_WORD - MAIN
+    if bytes(m[word - 2:word]) != b'\xfc\xcc':
+        raise Refuse('the start-up loader is not the one we know')
+    old, = struct.unpack_from('<I', m, word)
+    if not SECTION_4_END <= old <= LO:
+        raise Refuse(f'the base loads section 4 to {old:#x}, past our start {LO:#x}')
+    if set(m[old - MAIN:HI - MAIN]) != {0xff}:
+        raise Refuse(f'our range is in use in the base ({old:#x}..{HI:#x} is not empty)')
+    end = LO + max(PAGE, (len(blob) + PAGE - 1) // PAGE * PAGE)
+    m[LO - MAIN:LO - MAIN + len(blob)] = blob
+    struct.pack_into('<I', m, word, end)
+    return end
+
+
+def _regs(mask):
+    names = [n for bit, n in ((0x80, 'd2'), (0x40, 'd3'), (0x20, 'a2'), (0x10, 'a3')) if mask & bit]
+    if mask & 0x0f:
+        raise Refuse(f'register mask {mask:#x} is not one we handle')
+    return '[' + ','.join(names) + ']'
+
+
+def _glue(name, site, was):
+    """Enters from the site by jmp, inside the stock caller's frame. d0, d1, a0 and a1 reach what ran there before."""
+    lines = [f'at_in_{name}:', ' add -20,sp', ' mov d0,(4,sp)', ' mov d1,(8,sp)', ' mov a0,(12,sp)', ' mov a1,(16,sp)',
+             f' call {site.handler},[d2,d3,a2,a3],36',
+             ' mov (4,sp),d0', ' mov (8,sp),d1', ' mov (12,sp),a0', ' mov (16,sp),a1', ' add 20,sp']
+    if was[0] == 'call':
+        lines += [f' call at_was_{name},{_regs(was[2])},{was[3]}', f' jmp at_back_{name}']
+    else:
+        lines += [f' jmp at_was_{name}']
+    return '\n'.join(lines) + '\n'
+
+
+def _run(*cmd):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    if r.returncode:
+        raise Refuse((r.stderr or r.stdout).strip())
+    return r.stdout
+
+
+def _symbols(tools, elf):
+    rows = (line.split() for line in _run(tools / 'binutils/nm-new', elf).splitlines())
+    return {r[2]: int(r[0], 16) for r in rows if len(r) == 3}
+
+
+def build(base, src, build_id, out, tools):
+    base, src, out, tools = Path(base), Path(src), Path(out), Path(tools)
+    if not (build_id.isascii() and build_id.isprintable() and 0 < len(build_id) <= 40 and '"' not in build_id):
+        raise Refuse('the build id must be 1 to 40 plain characters')
+    raw = base.read_bytes()
+    base_name, comps = read_base(raw)
+    main = comps[0]
+    m = bytearray(main['dec'])
+    out.mkdir(parents=True, exist_ok=True)
+
+    asm = [tools / 'gas/as-new', '-I', out, '-I', HERE / 'src']
+    _run(*asm, '-o', out / 'probe.o', src)
+    defined = _symbols(tools, out / 'probe.o')
+    used = {n: s for n, s in HOOKS.items() if s.handler in defined}
+    if not used:
+        raise Refuse(f'{src.name} defines no hook handler ({", ".join(s.handler for s in HOOKS.values())})')
+    was = {n: read_site(m, s) for n, s in used.items()}
+    (out / 'glue.s').write_text(
+        ' .section .astro.enter,"ax"\n' + ''.join(_glue(n, used[n], was[n]) for n in used) +
+        f' .globl at_id\nat_id: .asciz "{build_id}"\n .globl at_base\nat_base: .asciz "{base_name}"\n .balign 4\n' +
+        ''.join(f' .globl at_in_{n}\n' for n in used))
+    _run(*asm, '-o', out / 'glue.o', out / 'glue.s')
+    names = [f'--defsym=at_was_{n}={w[1]:#x}' for n, w in was.items()]
+    names += [f'--defsym=at_back_{n}={used[n].addr + 5:#x}' for n in used]
+    _run(tools / 'ld/ld-new', '-T', HERE / 'src/astro.ld', *names, '-o', out / 'probe.elf', out / 'glue.o', out / 'probe.o')
+    _run(tools / 'binutils/objcopy', '-O', 'binary', '-j', '.astro', out / 'probe.elf', out / 'probe.bin')
+    blob, sym = (out / 'probe.bin').read_bytes(), _symbols(tools, out / 'probe.elf')
+    if sym['at_start'] != LO or sym['at_end'] - LO != len(blob):
+        raise Refuse('the linked code is not where it should be')
+
+    end = place(m, blob)
+    for n, s in used.items():
+        entry = sym[f'at_in_{n}']
+        m[s.addr - MAIN:s.addr - MAIN + 5] = b'\xdc' + struct.pack('<i', entry - s.addr)
+
+    # nothing else may differ from the base
+    mine = [(LO, LO + len(blob)), (END_WORD, END_WORD + 4)] + [(s.addr, s.addr + 5) for s in used.values()]
+    back = bytearray(m)
+    for lo, hi in mine:
+        back[lo - MAIN:hi - MAIN] = main['dec'][lo - MAIN:hi - MAIN]
+    if bytes(back) != main['dec']:
+        raise Refuse('a byte outside the probe changed')
+
+    trl = bytearray(main['trl'])
+    struct.pack_into('<I', trl, 28, 0)
+    struct.pack_into('<I', trl, 28, -(wordsum(main['hdr']) + wordsum(bytes(m)) + wordsum(bytes(trl))) & 0xffffffff)
+    pkg = b''.join([main['hdr'], encode(bytes(m)), bytes(trl)] + [c['hdr'] + c['enc'] + c['trl'] for c in comps[1:]])
+    again = parse(pkg)
+    if len(pkg) != len(raw) or not all(c['checksum_ok'] for c in again) or again[0]['dec'] != bytes(m):
+        raise Refuse('the finished package does not read back')
+
+    (out / 'main.bin').write_bytes(bytes(m))
+    (out / 'E1479999.BIN').write_bytes(pkg)
+    report = dict(id=build_id, base=base_name, base_sha256=_hash(raw), source=src.name, source_sha256=_hash(src.read_bytes()),
+                  code_bytes=len(blob), loaded_to=end, extra_load_bytes=end - struct.unpack_from('<I', main['dec'], END_WORD - MAIN)[0],
+                  hooks={n: dict(site=hex(used[n].addr), chained_to=hex(was[n][1])) for n in used},
+                  package_sha256=_hash(pkg), main_sha256=_hash(bytes(m)),
+                  symbols={k: hex(v) for k, v in sorted(sym.items()) if k.startswith(('at_', 'p0_', 'p1_'))})
+    (out / 'build.json').write_text(json.dumps(report, indent=1) + '\n')
+    return report
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--base', required=True, type=Path)
+    ap.add_argument('--src', required=True, type=Path)
+    ap.add_argument('--id', required=True)
+    ap.add_argument('--out', required=True, type=Path)
+    ap.add_argument('--toolchain', type=Path, default=os.environ.get('OM3_TOOLCHAIN', Path.home() / 'om3-work/toolchain/build'))
+    a = ap.parse_args()
+    try:
+        r = build(a.base, a.src, a.id, a.out, a.toolchain)
+    except Refuse as e:
+        print('Refused:', e)
+        return 1
+    print(f"{r['id']} on {r['base']}: {r['code_bytes']} bytes at {LO:#x}, section 4 loaded to {r['loaded_to']:#x} "
+          f"({r['extra_load_bytes'] // 1024} KiB more than the base)")
+    for n, h in r['hooks'].items():
+        print(f"  hook {n} at {h['site']}, then {h['chained_to']}")
+    print(f"  {a.out / 'E1479999.BIN'}  sha256 {r['package_sha256']}")
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
