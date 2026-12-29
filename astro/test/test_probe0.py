@@ -68,6 +68,10 @@ class Probe0:
         self.assertEqual([(e['kind'], e['b']) for e in r['events']],
                          [(k, n) for n in (1, 2, 3) for k in ('half', 'release')])
 
+    def test_a_shot_counts_as_one_half_press(self):
+        r = readlog.parse(self.play(CFG, f's2 {WAIT} {self.counter(1)}')['log'], ID)
+        self.assertEqual([(e['kind'], e['b']) for e in r['events']], [('half', 1), ('full', 1), ('full up', 1), ('release', 1)])
+
     def test_later_presses_are_added(self):
         r = readlog.parse(self.play(CFG, f'{THREE} s1 {WAIT}')['log'], ID)
         self.assertEqual((len(r['events']), r['presses'], r['writes'], r['problems']), (8, 4, 2, []))
@@ -110,6 +114,11 @@ class Probe0:
 
 class OnStock(Probe0, unittest.TestCase):
     base = emu.STOCK
+
+    def test_start_up_loads_every_byte_and_starts_no_task(self):
+        for tokens, tasks in (('menu wait:2000', []), ('s1 wait:500', [self.sym['at_writer']])):
+            card = emu.card_with(self.tmp, 'ASTRO.CFG', CFG)
+            self.assertEqual(emu.patch_audit(Path(self.dir.name) / 'build/main.bin', card, tokens), ([], tasks), tokens)
 
 
 class OnCaduceus(Probe0, unittest.TestCase):

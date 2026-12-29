@@ -23,7 +23,6 @@ if emu.READY:
 ID = 'astro-p1-1'
 CFG = f'{ID}\r\nlog=on\r\n'.encode()
 SCRATCH, SP = 0x1000, 0x800                  # the made-up stack and records of one entry
-MASKS = {0x60415216: 0x24}
 
 
 def words(*w):
@@ -63,6 +62,7 @@ def reply(i, err, *args):
     return dict(regs=dict(a0=at(REC), d2=err, a3=at(OBJ)), mem=packet(i, *args))
 
 
+HALF = dict(regs=dict(d0=0x100, d1=0x55, a0=at(REC), a1=0x66), mem=[[at(REC), words(0x02000100)]])
 OVER = dict(regs=dict(d0=1, d1=2, a0=3, a1=4), mem=[])
 PAIR = dict(regs=dict(a0=at(REC), a1=at(0x700), a2=at(OBJ)),
             mem=[[at(REC + 16), words(5208 << 16, 3912 << 16)], [at(OBJ + 12), words(0x1111, 0x2222, 0x3333)]])
@@ -103,14 +103,14 @@ class Probe1(unittest.TestCase):
         r = readlog.parse(raw, ID)
         if check:
             self.assertEqual(r['problems'], [])
-        return [(e['kind'], e['a'], e['b']) for e in r['events'] if e['kind'] not in ('half', 'release', 'tilt')]
+        return [(e['kind'], e['a'], e['b']) for e in r['events'] if e['kind'] not in ('half', 'release', 'full', 'full up', 'tilt')]
 
     # --- it may not change anything for the camera
 
     def test_the_camera_sees_the_same_registers_and_stack_at_every_site(self):
-        cases = [('shut', shut(24)), ('curt', curt(0x60000)), ('step', step(0x10000040, 1)), ('send', send(12, 0x00050000)),
+        cases = [('half', HALF), ('shut', shut(24)), ('curt', curt(0x60000)), ('step', step(0x10000040, 1)), ('send', send(12, 0x00050000)),
                  ('reply', reply(20, 0, 7, 8, 9)), ('over', OVER), ('lover', OVER), ('pair', PAIR), ('gnd', GND)]
-        self.assertEqual({n for n, _ in cases} | {'half'}, set(self.r['hooks']))
+        self.assertEqual({n for n, _ in cases}, set(self.r['hooks']))
         steps = [{'key': 's1'}] + [self.enter(*c) for c in cases]
         card = emu.card_with(self.tmp, 'ASTRO.CFG', CFG)
         ours, _, _ = emu.sites(self.image, card, self.tmp, steps, self.sym['at_writer'])
@@ -186,6 +186,20 @@ class Probe1(unittest.TestCase):
         out, _, card = emu.sites(self.image, emu.card_with(self.tmp, 'ASTRO.CFG', CFG), self.tmp, [{'key': 's1'}, {'wait': 2500}], self.sym['at_writer'])
         r = readlog.parse(emu.read_file(card, self.tmp, 'ASTRO.TXT'), ID)
         self.assertEqual([e['kind'] for e in r['events']][:3], ['half', 'tilt', 'release'])
+
+    def test_a_shot_of_the_emulator(self):
+        """The three places om-emu does reach at a full press: its camera program ends the still, then sets the IS mode."""
+        out, _, card = emu.sites(self.image, emu.card_with(self.tmp, 'ASTRO.CFG', CFG), self.tmp, [{'key': 's2'}, {'wait': 5000}], self.sym['at_writer'])
+        r = readlog.parse(emu.read_file(card, self.tmp, 'ASTRO.TXT'), ID)
+        self.assertEqual((r['presses'], r['problems']), (1, []))
+        kinds = [e['kind'] for e in r['events']]
+        self.assertEqual([k for k in kinds if k != 'tilt'], ['half', 'full', 'full up', 'release', 'over', 'is send', 'is reply'])
+        self.assertEqual(kinds.count('tilt'), 2)                      # at the half-press and at the end of the exposure
+
+    def test_start_up_loads_every_byte_and_starts_no_task(self):
+        for tokens, tasks in (('menu wait:2000', []), ('s1 wait:500', [self.sym['at_writer']])):
+            card = emu.card_with(self.tmp, 'ASTRO.CFG', CFG)
+            self.assertEqual(emu.patch_audit(self.image, card, tokens), ([], tasks), tokens)
 
     def test_no_config_no_log(self):
         self.assertIsNone(self.events(('shut', shut(24)), ('send', send(12, 1)), ('curt', curt(0x40000)), cfg=None))

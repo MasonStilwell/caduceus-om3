@@ -12,7 +12,7 @@
  * The file has a fixed length, with spaces: the camera's fopen "w" does not truncate. Nothing overwrites an event: when
  * a list is full the rest are only counted ("lost"), and a run with lost events proves nothing.
  *
- * The probe defines at_kinds, 8 characters for each event kind (padded with spaces), and at_presses.
+ * The probe defines at_kinds: 8 characters for each event kind (padded with spaces). The first four are AL_KEYS.
  */
  .section .astro,"ax"
  .set UC, 0x40000000              /* cached address + UC = the same memory, uncached */
@@ -29,6 +29,42 @@
  .set AL_TRIES, 5                 /* failed writes before it waits for the next event */
  .set AL_STACK, 4096
  .set AL_PRIO, 56                 /* as upstream's log writer, camera-tested */
+
+/* al_key: `call al_key,[d2,d3,a2,a3],36`, a0 = the camera's event word at 0x60415216 (HLS_EVENT task) -> d0 1 at a
+ * half-press, else 0. Counts half-presses, keeps al_down, switches the log on at the first event and logs each one:
+ * event kinds 0 half-press, 1 its release, 2 full press, 3 its release; values: the word, half-presses so far.
+ * The word: low half 0x100 half-press, 0x101 full press; byte 2 is 0 when pressed, 1 when released. Seen in om-emu;
+ * upstream reads byte 2 on the camera (lg_pr). */
+ .macro AL_KEYS
+ .ascii "half    release full    full up "
+ .endm
+al_key:
+ mov (a0),d3
+ movbu (2,a0),d2
+ and 1,d2
+ btst 1,d3
+ bne 2f                           /* a full press comes between a half-press and its release */
+ mov 1,d0
+ sub d2,d0
+ movbu d0,(al_down + UC)
+ mov (at_presses + UC),d1
+ add d0,d1
+ mov d1,(at_presses + UC)
+ bra 3f
+2:
+ add 2,d2
+3:
+ call al_go,[d2,d3,a2,a3],32
+ mov d2,d0
+ mov d3,d1
+ mov (at_presses + UC),a0
+ call al_ev,[d2,d3,a2],24
+ clr d0
+ cmp 0,d2
+ bne 4f
+ mov 1,d0
+4:
+ ret [d2,d3,a2,a3],36
 
 /* al_go: `call al_go,[d2,d3,a2,a3],32`, at a shutter event in the HLS_EVENT task. Decides once, when a card is in,
  * whether the log is on, and then makes the writer task. No card: it asks again at the next event. */
@@ -510,15 +546,16 @@ al_t8:    .asciz " lost="
 al_t9:    .asciz "END writes="
 al_nl:    .asciz "\r\n"
  .balign 16                       /* from here on: what changes, uncached only */
- .global al_mem, al_down, al_busy
+ .global al_mem, al_down, al_busy, at_presses
 al_mem:    .long 0                /* the four lists (malloc): 4096 bytes each: events, lost, 0, 0, then per event kind,
                                      USCLK, two values */
 al_buf:    .long 0                /* the writer's text (malloc) */
 al_done:   .long 0                /* events in the last file written */
 al_writes: .long 0
 al_bad:    .long 0                /* failed writes since the last event */
+at_presses: .long 0               /* half-presses since power-on */
 al_on:     .byte 0                /* 0 not decided, 1 on, 2 off */
-al_down:   .byte 0                /* the probe: 1 while the shutter button is held */
+al_down:   .byte 0                /* 1 while the shutter button is held */
 al_busy:   .byte 0                /* the probe: 1 while the camera must not be disturbed */
  .balign 4
 al_rb:     .space 68              /* ASTRO.CFG */

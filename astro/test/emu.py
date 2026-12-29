@@ -76,3 +76,11 @@ def sites(image, card, tmp, steps, task=None, watch=(), tag='sites'):
     run(['node', Path(__file__).with_name('sites.mjs'), EMU, image, card, out, saved, todo], env)
     d = json.loads(out.read_text())
     return d['out'], d['hits'], saved
+
+
+def patch_audit(image, card, tokens):
+    """om-emu's own audit of a stock-based build: (changed bytes that the camera's start-up does not load, the entries of
+    our tasks that started). session.mjs writes the card back: give it one of your own."""
+    out = run(['node', EMU / 'bin/session.mjs', '--model', 'E147', '--main', image, '--card', card, *tokens.split()])
+    a = json.loads([line for line in out.splitlines() if line.strip()][-1])['patch_audit']
+    return a['unloaded'], [int(t, 16) + 0x10021020 for t in a['tasks']]

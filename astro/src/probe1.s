@@ -7,47 +7,32 @@
  * its sp in a1. They may change any register. Only at_half, at_over and at_lover run in a task. Take the others for
  * interrupts: they only read memory and call al_ev. */
  .include "alog.s"
- .set K_HALF, 0                   /* event kinds: the order of at_kinds. Values: */
- .set K_RELEASE, 1                /* the camera's event word; half-presses so far */
- .set K_TILT, 2                   /* roll << 16 | pitch, 0.1 degree; orientation << 16 | pitch valid << 8 | roll valid */
- .set K_SHUTTER, 3                /* type << 16 | driver command (type 1: dark frame); its second word (time?) */
- .set K_CURTAIN, 4                /* event bits; type << 16 | request */
- .set K_MEASURED, 5               /* type << 16 | request; the time the driver measured */
- .set K_STEP, 6                   /* step; the capture's flags */
- .set K_SEND, 7                   /* stabiliser command id << 16; its first 4 argument bytes */
- .set K_REPLY, 8                  /* id << 16 | error; the first 4 bytes of the answer */
- .set K_MORE, 9                   /* the next 8 bytes of a status answer */
- .set K_OVER, 10                  /* 0 still, 1 Live, << 16 | TAKE_MAIN's state; stop flags << 16 | first error */
- .set K_PAIRIN, 11                /* the two raw buffers' ids */
- .set K_PAIROUT, 12               /* the result's id; width << 16 | height */
- .set K_GNDIN, 13                 /* Live GND's last step: its two inputs' addresses (weak, strong) */
- .set K_GNDOUT, 14                /* the output's address; A << 16 | width of the line */
+ /* event kinds from 4 on: the order of at_kinds. Their two values: */
+ .set K_TILT, 4                   /* roll << 16 | pitch, 0.1 degree; orientation << 16 | pitch valid << 8 | roll valid */
+ .set K_SHUTTER, 5                /* type << 16 | driver command (type 1: dark frame); its second word (time?) */
+ .set K_CURTAIN, 6                /* event bits; type << 16 | request */
+ .set K_MEASURED, 7               /* type << 16 | request; the time the driver measured */
+ .set K_STEP, 8                   /* step; the capture's flags */
+ .set K_SEND, 9                   /* stabiliser command id << 16; its first 4 argument bytes */
+ .set K_REPLY, 10                 /* id << 16 | error; the first 4 bytes of the answer */
+ .set K_MORE, 11                  /* the next 8 bytes of a status answer */
+ .set K_OVER, 12                  /* 0 still, 1 Live, << 16 | TAKE_MAIN's state; stop flags << 16 | first error */
+ .set K_PAIRIN, 13                /* the two raw buffers' ids */
+ .set K_PAIROUT, 14               /* the result's id; width << 16 | height */
+ .set K_GNDIN, 15                 /* Live GND's last step: its two inputs' addresses (weak, strong) */
+ .set K_GNDOUT, 16                /* the output's address; A << 16 | width of the line */
  .global at_half, at_shut, at_curt, at_step, at_send, at_reply, at_over, at_lover, at_pair, at_gnd
  .set POLL_ALL, 8                 /* of each status question: the first answers after a half-press, then */
  .set POLL_EACH, 64               /* ... one in so many */
 
+/* The shutter button (alog.s), and the tilt at each half-press. */
 at_half:
- mov (a0),d3
- movbu (2,a0),d2
- and 1,d2                         /* 0 half-press, 1 release: also the event kind */
- bne 1f
- mov (at_presses + UC),d0
- inc d0
- mov d0,(at_presses + UC)
+ call al_key,[d2,d3,a2,a3],36
+ cmp 0,d0
+ beq 1f
  call p1_zero,[],0
-1:
- mov 1,d0
- sub d2,d0
- movbu d0,(al_down + UC)
- call al_go,[d2,d3,a2,a3],32
- mov d2,d0
- mov d3,d1
- mov (at_presses + UC),a0
- call al_ev,[d2,d3,a2],24
- cmp 0,d2
- bne 2f
  call p1_tilt,[d2,d3,a2,a3],36
-2:
+1:
  ret [d2,d3,a2,a3],36
 
 /* d1 = driver command, a2 = its record: +0 command, +2 type. 18, 19, 24: the exposure is timed from here; 22: Live opens
@@ -283,10 +268,9 @@ p1_zero:
  ret [],0
 
 at_kinds:
- .ascii "half    release tilt    shutter curtain measuredstep    is send is replyis more over    "
+ AL_KEYS
+ .ascii "tilt    shutter curtain measuredstep    is send is replyis more over    "
  .ascii "pair in pair outgnd in  gnd out "
  .balign 16
- .global at_presses
-at_presses: .long 0
 p1_polls:   .space 9 * 4          /* answers to the status questions 17 to 25 since the last half-press */
  .balign 16
