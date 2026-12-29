@@ -25,7 +25,8 @@
  .set AL_PART, 12288              /* 255 lines of 45, a title and the end line */
  .set AL_POLL, 100                /* the writer looks every 100 ms */
  .set AL_QUIET, 10                /* ... and writes after this many looks with nothing new */
- .set AL_BUSYMAX, 6000            /* ... or this many (10 min) when al_busy was left set */
+ .set AL_LONGEST, 100             /* ... or this many (10 s) with something not written yet: events that never stop */
+ .set AL_BUSYMAX, 6000            /* ... and in this many (10 min) even when al_busy was left set */
  .set AL_TRIES, 5                 /* failed writes before it waits for the next event */
  .set AL_STACK, 4096
  .set AL_PRIO, 56                 /* as upstream's log writer, camera-tested */
@@ -33,15 +34,20 @@
 /* al_key: `call al_key,[d2,d3,a2,a3],36`, a0 = the camera's event word at 0x60415216 (HLS_EVENT task) -> d0 1 at a
  * half-press, else 0. Counts half-presses, keeps al_down, switches the log on at the first event and logs each one:
  * event kinds 0 half-press, 1 its release, 2 full press, 3 its release; values: the word, half-presses so far.
- * The word: low half 0x100 half-press, 0x101 full press; byte 2 is 0 when pressed, 1 when released. Seen in om-emu;
- * upstream reads byte 2 on the camera (lg_pr). */
+ * The word: low half 0x100 half-press, 0x101 full press. Byte 2: 0 pressed, 1 released, seen in om-emu; upstream reads it
+ * on the camera (lg_pr). The camera knows two more pairs, 4 and 5, 7 and 8 (its table at 0x60624d1c; what presses them is
+ * not known), and turns the last into 0 and 1 itself, after us. */
+ .set AL_UPS, 1 << 1 | 1 << 5 | 1 << 8
  .macro AL_KEYS
  .ascii "half    release full    full up "
  .endm
 al_key:
  mov (a0),d3
- movbu (2,a0),d2
- and 1,d2
+ movbu (2,a0),d1
+ and 15,d1
+ mov AL_UPS,d2
+ lsr d1,d2
+ and 1,d2                         /* 1 = released */
  btst 1,d3
  bne 2f                           /* a full press comes between a half-press and its release */
  mov 1,d0
@@ -263,7 +269,8 @@ al_ev:
 9:
  ret [d2,d3,a2],24
 
-/* al_sum: `call al_sum,[],0` -> d0 = all events so far, kept or lost. Uses d1, a0, a1. */
+/* al_sum: `call al_sum,[],0` -> d0 = the events kept so far, and 1 more for each list that lost some. So a full list is
+ * written once more and then no longer. Uses d1, a0, a1. */
 al_sum:
  mov (al_mem + UC),a0
  clr d0
@@ -272,54 +279,64 @@ al_sum:
  mov (a0),d1
  add d1,d0
  mov (4,a0),d1
- add d1,d0
+ cmp 0,d1
+ beq 2f
+ inc d0
+2:
  add 4096,a0
  add -1,a1
  cmp 0,a1
  bne 1b
  ret [],0
 
-/* at_writer: our task's entry (ASTROLOG). Writes the file when there is something new, nothing came for a second, the
- * shutter button is up, al_busy is 0 and a card is in. It never ends; switching off ends it.
- * d3: events seen, a3: looks since the last one, (4,sp) the file, (8,sp) the part. */
+/* at_writer: our task's entry (ASTROLOG). Writes the file when there is something new, nothing came for a second (or it
+ * waits for 10), the shutter button is up, al_busy is 0 and a card is in. It never ends; switching off ends it.
+ * d3: events seen, a3: looks since the last one, a2: looks with something not written, (4,sp) the file. */
  .global at_writer
 at_writer:
  add -16,sp                       /* (0,sp) is the calls' */
  clr d3
+0:
+ mov 0,a2
  mov 0,a3
 1:
  mov AL_POLL,d0
  call sdl_dly_tsk,[d2,a2,a3],16
  call al_sum,[],0
+ mov (al_done + UC),d1
+ cmp d1,d0
+ beq 0b
+ inc a2
+ inc a3
  cmp d3,d0
  beq 2f
  mov d0,d3
  clr d1
  mov d1,(al_bad + UC)
  mov 0,a3
- bra 1b
 2:
- mov (al_done + UC),d1
- cmp d1,d0
- beq 1b
- inc a3
  movbu (al_down + UC),d0
  cmp 0,d0
  bne 1b
  movbu (al_busy + UC),d0
  cmp 0,d0
  beq 3f
- cmp AL_BUSYMAX,a3
+ cmp AL_BUSYMAX,a2
  bcs 1b
 3:
  cmp AL_QUIET,a3
+ bcc 4f
+ cmp AL_LONGEST,a2
  bcs 1b
+4:
  call al_med,[],0
  cmp 0,d0
  beq 1b
  mov (al_writes + UC),d0
  inc d0
  mov d0,(al_writes + UC)
+ mov (USCLK),d0
+ mov d0,(al_stamp + UC)
  mov al_ptxt,a0
  mov al_mw,a1
  call fopen,[],4
@@ -347,14 +364,13 @@ at_writer:
  mov d3,(al_done + UC)
  bra 1b
 6:                                /* it did not work: wait again, and give up after AL_TRIES until the next event */
- mov 0,a3
  mov (al_bad + UC),d0
  inc d0
  mov d0,(al_bad + UC)
  cmp AL_TRIES,d0
- blt 1b
+ blt 0b
  mov d3,(al_done + UC)
- bra 1b
+ bra 0b
 
 /* al_text: `call al_text,[d2,d3,a2,a3],32`: part d0 of the file in al_buf (0 its start, 1 to 4 a CPU's list) -> d0 its
  * length. d2 the part, then the row; (4,sp) the rows; (8,sp) the length; (12,sp) the part. */
@@ -396,6 +412,7 @@ al_text:
  mov (al_writes + UC),d0
  mov 4,d1
  call al_d,[d2,d3,a2],16
+ call al_mark,[d2],8
  mov al_t5,a1
  call al_s,[],0
  jmp al_tret
@@ -420,6 +437,7 @@ al_list:
  mov (4,a3),d0
  mov 5,d1
  call al_d,[d2,d3,a2],16
+ call al_mark,[d2],8
  mov al_nl,a1
  call al_s,[],0
  add 16,a3
@@ -467,14 +485,21 @@ al_list:
  bne al_tret
  mov al_t9,a1
  call al_s,[],0
- mov (al_writes + UC),d0
- mov 4,d1
- call al_d,[d2,d3,a2],16
+ call al_mark,[d2],8
  mov al_nl,a1
  call al_s,[],0
 al_tret:
  mov (8,sp),d0
  ret [d2,d3,a2,a3],32
+
+/* al_mark: `call al_mark,[d2],8`: this write's mark at a0 -> a0 after it. The same in every part, and another at the next
+ * write or power-on, so a file with old parts in it shows. Uses d0, d1, a1. */
+al_mark:
+ mov al_ts,a1
+ call al_s,[],0
+ mov (al_stamp + UC),d0
+ call al_x,[d2],8
+ ret [d2],8
 
 /* al_s: `call al_s,[],0`: the string at a1 to a0 -> a0 after it. Uses d0, a1. */
 al_s:
@@ -535,7 +560,7 @@ al_mw:    .asciz "w"
 al_tname: .asciz "ASTROLOG"
 al_ask:   .asciz "log=on"
 al_hex:   .ascii "0123456789abcdef"
-al_t1:    .asciz "OM-3 astro probe log, format 1\r\nbuild="
+al_t1:    .asciz "OM-3 astro probe log, format 2\r\nbuild="
 al_t2:    .asciz "\r\nbase="
 al_t3:    .asciz "\r\npresses="
 al_t4:    .asciz " writes="
@@ -543,7 +568,8 @@ al_t5:    .asciz "\r\nn, microseconds since power-on (starts again after 35 min)
 al_t6:    .asciz "cpu "
 al_t7:    .asciz " events="
 al_t8:    .asciz " lost="
-al_t9:    .asciz "END writes="
+al_t9:    .asciz "END"
+al_ts:    .asciz " stamp="
 al_nl:    .asciz "\r\n"
  .balign 16                       /* from here on: what changes, uncached only */
  .global al_mem, al_down, al_busy, at_presses
@@ -552,6 +578,7 @@ al_mem:    .long 0                /* the four lists (malloc): 4096 bytes each: e
 al_buf:    .long 0                /* the writer's text (malloc) */
 al_done:   .long 0                /* events in the last file written */
 al_writes: .long 0
+al_stamp:  .long 0                /* the clock when the last write began */
 al_bad:    .long 0                /* failed writes since the last event */
 at_presses: .long 0               /* half-presses since power-on */
 al_on:     .byte 0                /* 0 not decided, 1 on, 2 off */

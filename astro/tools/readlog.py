@@ -15,7 +15,7 @@ ROW = re.compile(r'^ *(\d+) +(\d+) (.{8}) ([0-9a-f]{8}) ([0-9a-f]{8})$')
 
 def parse(raw, build=None):
     text = raw.decode('latin1')
-    if not text.startswith('OM-3 astro probe log, format 1\r\n'):
+    if not text.startswith('OM-3 astro probe log, format 2\r\n'):
         raise ValueError('not a probe log')
     head = text[:HEAD]
 
@@ -24,13 +24,13 @@ def parse(raw, build=None):
         return m and (int(m[1]) if kind == r'\d+' else m[1].strip())
 
     r = dict(build=field('build', head, r'[^\r]*'), base=field('base', head, r'[^\r]*'),
-             presses=field('presses', head), writes=field('writes', head), events=[], problems=[])
+             presses=field('presses', head), writes=field('writes', head), stamp=field('stamp', head, r'[0-9a-f]{8}'), events=[], problems=[])
     bad = r['problems'].append
     if build is not None and r['build'] != build:
         bad(f"the log is from build {r['build']}, not {build}")
     if len(raw) != HEAD + CPUS * CPU:
         bad(f'the file is cut short or not whole: {len(raw)} bytes, not {HEAD + CPUS * CPU}')
-    lost = 0
+    lost, stamps = 0, {r['stamp']}
     for c in range(CPUS):
         part = text[HEAD + c * CPU:HEAD + (c + 1) * CPU]
         if not part.startswith(f'cpu {c} '):
@@ -39,6 +39,7 @@ def parse(raw, build=None):
         lines = part.split('\r\n')
         rows = [m for m in map(ROW.match, lines[1:]) if m]
         n = field('events', lines[0])
+        stamps.add(field('stamp', lines[0], r'[0-9a-f]{8}'))
         lost += field('lost', lines[0]) or 0
         if len(rows) != n or [int(m[1]) for m in rows] != list(range(1, len(rows) + 1)):
             bad(f'cpu {c}: {len(rows)} of {n} events are there')
@@ -48,11 +49,11 @@ def parse(raw, build=None):
         r['events'] += [dict(us=int(m[2]), cpu=c, n=int(m[1]), kind=m[3].strip(), a=int(m[4], 16), b=int(m[5], 16)) for m in rows]
     if lost:
         bad(f'{lost} events lost: the list was full')
-    end = re.search(r'END writes= *(\d+)', text[HEAD + (CPUS - 1) * CPU:])
+    end = re.search(r'END stamp=([0-9a-f]{8})', text[HEAD + (CPUS - 1) * CPU:])
     if not end:
         bad('the file is cut short: no end line')
-    elif int(end[1]) != r['writes']:
-        bad('the start and the end are from two different writes')
+    elif stamps != {end[1]}:
+        bad('its parts are from two different writes')
     r['events'].sort(key=lambda e: (e['us'], e['cpu'], e['n']))
     return r
 

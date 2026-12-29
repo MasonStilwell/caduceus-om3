@@ -184,6 +184,42 @@ class Probe1(unittest.TestCase):
         first = [b for k, _, b in got if k == 'is reply']
         self.assertEqual(first, list(range(8)) + [64, 128])
 
+    def log_after(self, *steps):
+        """The log at the end of these steps, whole, or None."""
+        _, _, card = emu.sites(self.image, emu.card_with(self.tmp, 'ASTRO.CFG', CFG), self.tmp, list(steps), self.sym['at_writer'])
+        raw = emu.read_file(card, self.tmp, 'ASTRO.TXT')
+        return raw and readlog.parse(raw, ID)
+
+    def key(self, word):
+        return self.enter('half', dict(HALF, mem=[[at(REC), words(word)]]))
+
+    def test_every_source_of_the_shutter_button(self):
+        """The camera knows three pairs, in byte 2 of the event: 0 and 1, 4 and 5, 7 and 8 (its table at 0x60624d1c)."""
+        for down, up in ((0, 1), (4, 5), (7, 8)):
+            with self.subTest(source=down):
+                w = [0x02000000 | b << 16 | low for b, low in ((down, 0x100), (down, 0x101), (up, 0x101), (up, 0x100))]
+                r = self.log_after(*map(self.key, w), {'wait': 2500})
+                self.assertIsNotNone(r)
+                self.assertEqual([(e['kind'], e['a'], e['b']) for e in r['events'] if e['kind'] != 'tilt'],
+                                 list(zip(('half', 'full', 'full up', 'release'), w, (1, 1, 1, 1))))
+                self.assertEqual(r['presses'], 1)
+
+    def test_the_log_is_written_even_when_events_never_stop(self):
+        busy = [x for n in range(30) for x in (self.enter('send', send(12, n)), {'wait': 500})]
+        r = self.log_after({'key': 's1'}, *busy)
+        self.assertIsNotNone(r)
+        self.assertEqual(r['problems'], [])
+        self.assertGreater(sum(e['kind'] == 'is send' for e in r['events']), 15)
+
+    def test_the_camera_saying_it_is_over_ends_the_wait_too(self):
+        """Live opens the curtain (22) and is broken off: no curtain event follows."""
+        self.assertEqual([k for k, _, _ in self.events(('shut', shut(22)), ('lover', OVER))], ['shutter', 'over'])
+
+    def test_a_half_press_starts_the_count_of_status_answers_again(self):
+        ask = [self.enter('reply', reply(18, 0, n)) for n in range(20)]
+        r = self.log_after({'key': 's1'}, *ask, {'key': 's1'}, *ask, {'wait': 2500})
+        self.assertEqual([e['b'] for e in r['events'] if e['kind'] == 'is reply'], list(range(8)) * 2)
+
     def test_no_write_during_an_exposure(self):
         self.assertEqual([k for k, _, _ in self.events(('shut', shut(24)), ('curt', curt(0x20000)), ('curt', curt(0x40000)))],
                          ['shutter', 'curtain', 'curtain', 'measured'])

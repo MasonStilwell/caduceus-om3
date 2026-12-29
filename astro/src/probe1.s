@@ -30,13 +30,13 @@ at_half:
  call al_key,[d2,d3,a2,a3],36
  cmp 0,d0
  beq 1f
- call p1_zero,[],0
  call p1_tilt,[d2,d3,a2,a3],36
 1:
  ret [d2,d3,a2,a3],36
 
 /* d1 = driver command, a2 = its record: +0 command, +2 type. 18, 19, 24: the exposure is timed from here; 22: Live opens
- * the curtain. */
+ * the curtain. No file is written from then on until the curtain has finished (at_curt) or TAKE_MAIN says that the
+ * exposure is over (p1_end), as when Live is broken off. */
 at_shut:
  exthu d1
  mov d1,d0
@@ -148,8 +148,15 @@ at_reply:
  asl2 d1
  mov p1_polls + UC - 4 * 17,a0
  add d1,a0
+ mov (at_presses + UC),d1
+ asl 16,d1
  mov (a0),d0
- mov d0,d1
+ xor d1,d0                        /* the count, when it is of this half-press */
+ cmp 0xffff,d0
+ bls 2f
+ clr d0
+2:
+ add d0,d1
  inc d1
  mov d1,(a0)
  cmp POLL_ALL,d0
@@ -181,6 +188,8 @@ at_over:
 at_lover:
  mov 1,d2
 p1_end:
+ clr d0
+ movbu d0,(al_busy + UC)
  asl 16,d2
  movhu (TK_STATE),d0
  or d0,d2
@@ -255,22 +264,11 @@ p1_tilt:
 9:
  ret [d2,d3,a2,a3],36
 
-/* p1_zero: `call p1_zero,[],0`: count the status answers from 0 again. Uses d0, d1, a0. */
-p1_zero:
- mov p1_polls + UC,a0
- clr d0
- mov 9,d1
-1:
- mov d0,(a0)
- inc4 a0
- add -1,d1
- bne 1b
- ret [],0
-
 at_kinds:
  AL_KEYS
  .ascii "tilt    shutter curtain measuredstep    is send is replyis more over    "
  .ascii "pair in pair outgnd in  gnd out "
  .balign 16
-p1_polls:   .space 9 * 4          /* answers to the status questions 17 to 25 since the last half-press */
+p1_polls:   .space 9 * 4          /* for each status question 17 to 25: the half-press << 16 | its answers since. Only
+                                     at_reply writes here */
  .balign 16

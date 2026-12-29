@@ -13,14 +13,14 @@ def row(n, us, kind, a=0, b=0):
     return f'{n:3d} {us:10d} {kind:<8} {a:08x} {b:08x}\r\n'
 
 
-def log(cpus, build='astro-p1-1', writes=2, end=None, lost=(0, 0, 0, 0), presses=1):
-    out = (f'OM-3 astro probe log, format 1\r\nbuild={build}\r\nbase=stock 1.1\r\npresses={presses:5d} writes={writes:4d}\r\n'
+def log(cpus, build='astro-p1-1', writes=2, stamp=0x7a12ff03, stamps=(None,) * 5, lost=(0, 0, 0, 0), presses=1):
+    out = (f'OM-3 astro probe log, format 2\r\nbuild={build}\r\nbase=stock 1.1\r\npresses={presses:5d} writes={writes:4d} stamp={stamp:08x}\r\n'
            'n, microseconds since power-on, event, two values in hex\r\n').ljust(HEAD)
     for c in range(4):
         rows = cpus.get(c, [])
-        t = f'cpu {c} events={len(rows):4d} lost={lost[c]:5d}\r\n' + ''.join(row(i + 1, *r) for i, r in enumerate(rows))
+        t = f'cpu {c} events={len(rows):4d} lost={lost[c]:5d} stamp={stamps[c] or stamp:08x}\r\n' + ''.join(row(i + 1, *r) for i, r in enumerate(rows))
         if c == 3:
-            t += f'END writes={writes if end is None else end:4d}\r\n'
+            t += f'END stamp={stamps[4] or stamp:08x}\r\n'
         out += t.ljust(CPU)
     return out.encode()
 
@@ -46,8 +46,17 @@ class ReadLog(unittest.TestCase):
     def test_a_file_that_stops_early(self):
         self.problem(log(GOOD)[:20000], 'cut short')
 
-    def test_an_end_from_an_older_write(self):
-        self.problem(log(GOOD, writes=3, end=2), 'two different writes')
+    def test_parts_of_an_older_file(self):
+        """The counts start again at each power-on: only the stamp tells an old part from a new one."""
+        for part in range(5):
+            stamps = [None] * 5
+            stamps[part] = 0x7a12ff04
+            with self.subTest(part=part):
+                self.problem(log(GOOD, stamps=stamps), 'two different writes')
+
+    def test_a_log_of_the_first_format(self):
+        with self.assertRaises(ValueError):
+            readlog.parse(log(GOOD).replace(b'format 2', b'format 1'))
 
     def test_a_missing_row(self):
         raw = log(GOOD).replace(row(2, 9000, 'release', 0x02010100, 1).encode(), b' ' * 45)
