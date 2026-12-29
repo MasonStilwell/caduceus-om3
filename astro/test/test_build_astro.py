@@ -127,6 +127,28 @@ class Builds(unittest.TestCase):
         self.assertEqual(report['base'], 'Caduceus v0.42.1')
         self.assertEqual(report['hooks']['half']['chained_to'], '0x6031e93c')     # Caduceus's own handler still runs
 
+    def test_every_hook_site_is_as_we_know_it_on_each_base(self):
+        for base in (STOCK, RELEASE):
+            if base.is_file():
+                m = oc.parse(base.read_bytes())[0]['dec']
+                for name, site in ba.HOOKS.items():
+                    with self.subTest(base=base.name, site=name):
+                        self.assertIn(ba.read_site(m, site)[0], ('call', 'jmp'))
+
+    def test_a_long_call_is_replaced_whole(self):
+        site = ba.HOOKS['step']
+        self.assertEqual((site.stock[0], len(site.stock)), (0xdd, 7))
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'step.s'
+            src.write_text(IDLE.read_text().replace('at_half', 'at_step'))
+            r = ba.build(STOCK, src, 'step-1', Path(d) / 'out', TOOLS)
+            m = (Path(d) / 'out/main.bin').read_bytes()
+        at = site.addr - ba.MAIN
+        entry = int(r['symbols']['at_in_step'], 16)
+        self.assertEqual(m[at:at + 7], b'\xdc' + struct.pack('<i', entry - site.addr) + b'\xcb\xcb')      # jmp, nop, nop
+        self.assertEqual(int(r['symbols']['at_back_step'], 16), site.addr + 7)
+        self.assertEqual(r['hooks'], {'step': {'site': hex(site.addr), 'chained_to': hex(site.addr + struct.unpack('<i', site.stock[1:5])[0])}})
+
     def test_the_same_source_gives_the_same_package(self):
         self.assertEqual(self.built(STOCK)[0]['package_sha256'], self.built(STOCK)[0]['package_sha256'])
 

@@ -47,14 +47,35 @@ class Refuse(Exception):
 @dataclass(frozen=True)
 class Site:
     addr: int
-    stock: bytes                     # the camera's own call there: cd disp16 regs frame
-    handler: str                     # the probe's routine, `call HANDLER,[d2,d3,a2,a3],36`
+    stock: bytes                     # the camera's own call there: cd disp16 regs frame, or dd disp32 regs frame
+    handler: str                     # the probe's routine, `call HANDLER,[d2,d3,a2,a3],36`, a1 = the site's sp
     jumps: tuple = ()                # handlers known Caduceus releases jump to from here
 
 
+def _site(addr, stock, handler, jumps=()):
+    return Site(addr, bytes.fromhex(stock), handler, jumps)
+
+
+# All found by reading the code; astro/NOTES.md says what is known about each. The handler sees the site's registers
+# (a1 is its sp instead). Only half, over and lover run in a task: elsewhere count on an interrupt, and do not wait.
 HOOKS = {
-    # Each half-press and release. d0 = 256 or 257, a0 = the event record. Task HLS_EVENT, which the shutter waits for.
-    'half': Site(0x60415216, bytes.fromhex('cd2d01f024'), 'at_half', (0x6031e93c,)),
+    # each half-press and release: a0 = the event word. Task HLS_EVENT, which the shutter waits for
+    'half': _site(0x60415216, 'cd2d01f024', 'at_half', (0x6031e93c,)),
+    # a command goes to the shutter driver (and others: filter on d1): d1 = command, a2 = its record, +2 the type
+    'shut': _site(0x60134176, 'cd70240004', 'at_shut'),
+    # the shutter driver reports: d0 = event bits, d1 = the request, +0 command, +2 type (0 light, 1 dark)
+    'curt': _site(0x60180516, 'cd67f8f024', 'at_curt'),
+    # each step of a capture: d1 = step, (20,a1) = its object, whose first word is the capture
+    'step': _site(0x6089b152, 'dd1c368efff018', 'at_step'),
+    # a command goes to the stabiliser: a0 = the transaction, +28 its packet. And its answer: d2 = error, a3 = packet
+    'send': _site(0x6016da32, 'cdd9270004', 'at_send'),
+    'reply': _site(0x6016da6c, 'cd7b1b2014', 'at_reply'),
+    # TAKE_MAIN says the exposure is over: stills and Bulb; Live Time
+    'over': _site(0x603ddf1e, 'dd91adf3ffe01c', 'at_over'),
+    'lover': _site(0x603df07b, 'dd349cf3ffe01c', 'at_lover'),
+    # two raw frames are combined: Multiple Exposure and Image Overlay, a0 = the parameters; Live GND's last step, same
+    'pair': _site(0x6055ba87, 'dd1b65f5fff010', 'at_pair'),
+    'gnd': _site(0x608a1826, 'cd1912f04c', 'at_gnd'),
 }
 
 
@@ -76,12 +97,12 @@ def read_base(raw):
 def read_site(m, site):
     """What runs at the site now: ('call', target, register mask, frame) or ('jmp', target)."""
     at = site.addr - MAIN
-    now = bytes(m[at:at + 5])
+    now = bytes(m[at:at + len(site.stock)])
     if now == site.stock:
-        disp, regs, frame = struct.unpack('<hBB', now[1:])
+        disp, regs, frame = struct.unpack({0xcd: '<hBB', 0xdd: '<iBB'}[now[0]], now[1:])
         return 'call', site.addr + disp, regs, frame
     if now[0] == 0xdc:
-        target = (site.addr + struct.unpack('<i', now[1:])[0]) & 0xffffffff
+        target = (site.addr + struct.unpack('<i', now[1:5])[0]) & 0xffffffff
         if target in site.jumps:
             return 'jmp', target
     raise Refuse(f'hook site {site.addr:#x} holds {now.hex()}: neither the stock call nor a known Caduceus handler')
@@ -113,8 +134,10 @@ def _regs(mask):
 
 
 def _glue(name, site, was):
-    """Enters from the site by jmp, inside the stock caller's frame. d0, d1, a0 and a1 reach what ran there before."""
+    """Enters from the site by jmp, inside the stock caller's frame. All registers and the stack reach what ran there
+    before unchanged. The handler gets the site's sp in a1."""
     lines = [f'at_in_{name}:', ' add -20,sp', ' mov d0,(4,sp)', ' mov d1,(8,sp)', ' mov a0,(12,sp)', ' mov a1,(16,sp)',
+             ' mov sp,a1', ' add 20,a1',
              f' call {site.handler},[d2,d3,a2,a3],36',
              ' mov (4,sp),d0', ' mov (8,sp),d1', ' mov (12,sp),a0', ' mov (16,sp),a1', ' add 20,sp']
     if was[0] == 'call':
@@ -159,7 +182,7 @@ def build(base, src, build_id, out, tools):
         ''.join(f' .globl at_in_{n}\n' for n in used))
     _run(*asm, '-o', out / 'glue.o', out / 'glue.s')
     names = [f'--defsym=at_was_{n}={w[1]:#x}' for n, w in was.items()]
-    names += [f'--defsym=at_back_{n}={used[n].addr + 5:#x}' for n in used]
+    names += [f'--defsym=at_back_{n}={used[n].addr + len(used[n].stock):#x}' for n in used]
     _run(tools / 'ld/ld-new', '-T', HERE / 'src/astro.ld', *names, '-o', out / 'probe.elf', out / 'glue.o', out / 'probe.o')
     _run(tools / 'binutils/objcopy', '-O', 'binary', '-j', '.astro', out / 'probe.elf', out / 'probe.bin')
     blob, sym = (out / 'probe.bin').read_bytes(), _symbols(tools, out / 'probe.elf')
@@ -169,10 +192,11 @@ def build(base, src, build_id, out, tools):
     end = place(m, blob)
     for n, s in used.items():
         entry = sym[f'at_in_{n}']
-        m[s.addr - MAIN:s.addr - MAIN + 5] = b'\xdc' + struct.pack('<i', entry - s.addr)
+        size = len(s.stock)
+        m[s.addr - MAIN:s.addr - MAIN + size] = b'\xdc' + struct.pack('<i', entry - s.addr) + b'\xcb' * (size - 5)
 
     # nothing else may differ from the base
-    mine = [(LO, LO + len(blob)), (END_WORD, END_WORD + 4)] + [(s.addr, s.addr + 5) for s in used.values()]
+    mine = [(LO, LO + len(blob)), (END_WORD, END_WORD + 4)] + [(s.addr, s.addr + len(s.stock)) for s in used.values()]
     back = bytearray(m)
     for lo, hi in mine:
         back[lo - MAIN:hi - MAIN] = main['dec'][lo - MAIN:hi - MAIN]
@@ -193,7 +217,7 @@ def build(base, src, build_id, out, tools):
                   code_bytes=len(blob), loaded_to=end, extra_load_bytes=end - struct.unpack_from('<I', main['dec'], END_WORD - MAIN)[0],
                   hooks={n: dict(site=hex(used[n].addr), chained_to=hex(was[n][1])) for n in used},
                   package_sha256=_hash(pkg), main_sha256=_hash(bytes(m)),
-                  symbols={k: hex(v) for k, v in sorted(sym.items()) if k.startswith(('at_', 'p0_', 'p1_'))})
+                  symbols={k: hex(v) for k, v in sorted(sym.items()) if k.startswith(('at_', 'al_', 'p1_'))})
     (out / 'build.json').write_text(json.dumps(report, indent=1) + '\n')
     return report
 
