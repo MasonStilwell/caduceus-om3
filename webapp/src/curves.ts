@@ -1,9 +1,10 @@
 // Per-film R / G / B tone curves (Caduceus for OM-3, branch feature/rgb-curves, camera-tested test 4, 2026-11-15).
 // Each channel has 5 points at 0 / 25 / 50 / 75 / 100 % of the camera's 12-bit gamma output, each an offset of
-// -7..+7 steps of 48 (1.2 % of full scale). The camera bends its R, G and B gamma tables by a monotone cubic through
+// -7..+7 steps of 48 (1.2 % of full scale). The camera bends its R, G and B gamma tables by a cubic (Catmull-Rom) through
 // the points (firmware cv_prm / cv_d in st_run, in the same pass as split toning); this is the same integer maths as
 // research/rgbcurves/model.py, bit for bit. Not in LOOKS.BIN or the photo code yet: set on the camera's RGB row.
 import type { Look } from './pack';
+import bwf from './data/bwfilters.json';
 
 export type Channel = 'r' | 'g' | 'b';
 export interface RgbCurves { r: number[]; g: number[]; b: number[] }   // 5 offsets each, -7..7
@@ -22,11 +23,7 @@ export const hasCurves = (l: Look) => !!l.rgb && CHANNELS.some((c) => !curveIsFl
 function prm(v: number[]) {
   const Y = v.map((x) => Math.max(-CURVE_MAX, Math.min(CURVE_MAX, x)) * CURVE_STEP);
   const d = [0, 1, 2, 3].map((i) => tdiv((Y[i + 1] - Y[i]) * 4096, H[i]));
-  const m = [d[0], 0, 0, 0, d[3]];
-  for (let i = 1; i < 4; i++) {
-    const a = d[i - 1], b = d[i];
-    m[i] = a === 0 || b === 0 || (a < 0) !== (b < 0) ? 0 : tdiv(2 * a * b, a + b);
-  }
+  const m = [d[0], (d[0] + d[1]) >> 1, (d[1] + d[2]) >> 1, (d[2] + d[3]) >> 1, d[3]];   // Catmull-Rom tangents
   return { Y, A: [0, 1, 2, 3].map((i) => (H[i] * m[i]) >> 12), B: [0, 1, 2, 3].map((i) => (H[i] * m[i + 1]) >> 12) };
 }
 
@@ -64,6 +61,47 @@ export function parseCurves(v: unknown): RgbCurves | undefined {
 // grey (firmware mx_go, research/colourmix/model.py). Not in LOOKS.BIN or the photo code yet: set on the camera's Mix row.
 export const MIX_N = 6, MIX_MAX = 7, MIX_UNIT = 8;
 export const flatMix = (): number[] => [0, 0, 0, 0, 0, 0];
+
+/** Color Channels (the camera's Picture Mode row, Channel Swap in the code and formats): 1 R-G, 2 G-B, 3 R-B swap two
+ *  channels, 4 GBR and 5 BRG turn the three round (absent = Off). Output channel i takes the camera's channel p[i],
+ *  before the colour mix (ours = Mix x P). 6 and up is black and white: every output channel = w x Mix (bwWeights), so
+ *  the photo is gray, the mix works as a color filter and Halation glows gray. The value is 6 + the camera's Color
+ *  Filter (0 None .. 8 Cyan), with bits 4..5 = its level (0 Off .. 3) XOR 2, so the camera's own level +2 adds nothing.
+ *  Kept in CURVES.BIN v2 entry byte 19, the photo code's byte 45 and the photo's XMP. */
+export const CHANNEL_CHOICES = [[0, 'Off'], [6, 'B&W'], [1, 'R-G'], [2, 'G-B'], [3, 'R-B'], [4, 'GBR'], [5, 'BRG']] as const;   // the row's order
+export const BW_FILTERS = ['None', ...bwf.names];
+export const BW_LEVELS = ['Off', '+1', '+2', '+3'];
+export const BW_LEVEL = 2;                          // the camera's own
+export const SWAP_P: (number[] | null)[] = [null, [1, 0, 2], [0, 2, 1], [2, 1, 0], [1, 2, 0], [2, 0, 1]];
+export const isBwSwap = (s: number | undefined) => !!s && (s & 15) >= 6;
+export const bwFilter = (s: number) => (s & 15) - 6;
+export const bwLevel = (s: number) => s >> 4 ^ BW_LEVEL;
+export const bwSwap = (filter: number, level = BW_LEVEL) => 6 + filter | (level ^ BW_LEVEL) << 4;
+export const parseSwap = (v: unknown): number | undefined => (Number.isInteger(v) && (v as number) >= 1 && (v as number) < 0x40
+  && ((v as number) < 6 || (((v as number) & 15) >= 6 && ((v as number) & 15) < 6 + BW_FILTERS.length)) ? v as number : undefined);
+/** The value for firmware up to v0.42-beta, which refuses a whole CURVES.BIN with one above 10: the first four filters at
+ *  the level +2 as they are (any level but Off reads as +2), the other filters as plain B&W. */
+export const swapBeforeLevels = (s: number) => (s <= 10 ? s : bwFilter(s) <= 4 && bwLevel(s) ? bwSwap(bwFilter(s)) : bwSwap(0));
+export function swapName(s: number | undefined): string {
+  if (!s) return 'Off';
+  if (!isBwSwap(s)) return CHANNEL_CHOICES.find(([v]) => v === s)![1];
+  return bwFilter(s) ? `B&W ${BW_FILTERS[bwFilter(s)]} ${BW_LEVELS[bwLevel(s)]}` : 'B&W';
+}
+/** Black and white's weights for red, green and blue (sum 256): the brightness of the camera's filter (firmware sw_bw). */
+export const bwWeights = (s: number): number[] => (bwFilter(s) && bwLevel(s) ? bwf.filters[bwFilter(s) - 1][bwLevel(s) - 1] : bwf.none);
+/** The colour-mix matrix `mx` (or none) with the swap `s` applied first: Mix x P (B&W: every row w x Mix). Null when
+ *  both are off. */
+export function withSwap(mx: number[][] | null, s: number | undefined): number[][] | null {
+  const m = mx ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const w = s && isBwSwap(s) ? bwWeights(s) : undefined;
+  if (w) {
+    const row = [0, 1, 2].map((c) => (w[0] * m[0][c] + w[1] * m[1][c] + w[2] * m[2][c]) / 256);
+    return [row, row.slice(), row.slice()];
+  }
+  const p = s ? SWAP_P[s] : null;
+  if (!p) return mx;
+  return m.map((r) => [0, 1, 2].map((c) => r[p.indexOf(c)]));
+}
 export const mixIsFlat = (v?: number[]) => !v || v.every((x) => !x);
 export const hasMix = (l: Look) => !mixIsFlat(l.mix);
 

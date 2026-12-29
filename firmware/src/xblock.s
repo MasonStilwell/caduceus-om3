@@ -6,9 +6,9 @@
  .set XB_LOG, 0                   /* v0.25: the fast-grain logger (GLOG.BIN) off */
  .set XB_SHG, 0                   /* film test 11's Shading check before the camera grain (1: on; rebooted on the camera) */
  .set XB_H0, 0                    /* v0.28 halation probe h0 (camera-tested 2026-11-12): off */
- .set XB_HL, 1                    /* v0.28: the Halation row (slot +30, 1..5) on our looks' stills (editor.s hl_run) */
- .set XB_BD, 1                    /* borders: the Border row (slot +50, 1..5 white, -1..-5 black; Frame's old byte) on our looks' stills (editor.s bd_run) */
- .set XB_SH, 0                    /* gentler Shading (#22): off (owner, 2026-11-18: "turn the shading back to standard so it is as quick as normal"); 1 = s1, our own vignette on our COLOR looks' stills (shading.s vg_run) */
+ .set XB_HL, 1                    /* v0.28: the Halation row (slot +30, 1..5) on our looks' stills (editor.s hr_run) */
+ .set XB_BD, 1                    /* borders: the Border row (slot +50, 1..5 white, -1..-5 black; Frame's old byte) on our looks' stills (borders.s bd_run) */
+/* Our own Shading pass (#22) is no longer here: commit cb453f3629abe20629bd08bb6bf7f5239cef2ba0 has it (XB_SH, shading.s). */
 /* Caduceus for OM-3 v0.20 test 5: the Extras code block (appended to GUIDES.BIN, our own code).
  *
  * Runs from its heap buffer (uncached pool, as the camera's malloc returns), relocated in place by entry 0. Linked at
@@ -20,6 +20,9 @@
  * fields of this block (entry 0, once, before the block is published). No mul/div (MDR is the weight getter's return).
  */
  .am33_2
+ .include "stock.inc"
+ .include "keys.inc"
+ .include "slot.inc"
  .text
  .global _start
 _start:
@@ -66,10 +69,13 @@ xb_szo:
  .long xb_szr - xb_base           /* +152 #97: offset of the Image Aspect screen's records (crop.s cr_szr, XB_SZO) */
 xb_nrel:
  .long 0                          /* relocation count (written by the build) */
+ .balign 8
+ jmp xb_xmp                       /* +160 #115 look in the photo: the JPEG XMP writer's hook (s_xmp, `calls`, a0 = the packet as copied into the JPEG; +152 is xb_szo, +156 xb_nrel) */
+ .balign 8
 
 /* xb_slot: `call xb_slot,[d2,d3],12` -> a1 = slot entry S of the effective COLOR1..4 profile, or 0. Uses d0, d1, a0. */
 xb_slot:
- mov 63153,d0
+ mov KEY_COLOR_PROFILE,d0
  clr d1
  mov 0,a0
  call getter,[d2,d3],12
@@ -99,11 +105,12 @@ xb_slot:
 
  .macro ARTB reg                  /* \reg = this look's Art Effect (S+50), 0 without XB_ART */
  .if XB_ART
- movbu (50,a1),\reg
+ movbu (SLOT_BORDER,a1),\reg
  .else
  clr \reg
  .endif
  .endm
+ .if XB_ART
 /* xb_art: d1 |= the job flags of S's Art Effect (a1 = S). Uses d0, a0; returns through MDR. */
 xb_art:
  .if XB_FX
@@ -119,6 +126,7 @@ xb_art:
  or d0,d1
 1:
  retf [],0
+ .endif
 
 /* capture (Art Effect -> flag converter 0x60555e47): a3 = capture, a2 = params+12 (flags), (-4,a2) = key.
  * Exit as stock: fx_back with d0 = the Art Effect id and a1 = its address, or fx_tail. */
@@ -126,8 +134,10 @@ xb_cap:
  .if XB_LOG
  call xb_mark,[d2,d3,a2,a3],20    /* fg1 log: a new slot for this capture */
  .endif
+ .if XB_OWNOFF
  clr d0
  movbu d0,(xb_ownf)
+ .endif
  clr d0
  movbu d0,(xb_gt)                 /* no camera grain unless a plain COLOR look with Grain below */
  movbu d0,(FD_G)                  /* #91: not a photo with our grain unless a COLOR look with Grain below */
@@ -135,10 +145,6 @@ xb_cap:
  add a3,a1
  movbu (a1),d0
  movbu d0,(FD_LO)
- clr d0
- .if XB_SH
- movbu d0,(VG_LVL)                /* gentler Shading: no vignette unless this still's Shading is taken over below */
- .endif
  mov 38225,a1
  add a3,a1
  movbu (a1),d0
@@ -150,7 +156,7 @@ xb_cap:
  call xb_slot,[d2,d3],12
  cmp 0,a1
  beq 7f
- movbu (53,a1),d0                 /* #91: Grain on this COLOR -> its photo takes our grain texture (xb_wl): the editor's
+ movbu (SLOT_GRAIN,a1),d0         /* #91: Grain on this COLOR -> its photo takes our grain texture (xb_wl): the editor's
                                      fd_dec gives it the Detail processing where the camera chose Drive Priority's */
  cmp 0,d0
  beq 33f
@@ -158,66 +164,54 @@ xb_cap:
  movbu d0,(FD_G)
 33:
  mov (a2),d1                      /* (data registers only: `movbu (d8,An),Am` misread on the camera) */
- .if XB_FX
+ .if XB_OWNOFF
  call xb_own,[],0                 /* v0.25: COLOR k's own Glow / Art Effect (no film) are not used: no row for them */
  movbu d0,(xb_ownf)
  cmp 0,d0
  bne 5f
  .endif
- .if XB_SH
- call xb_sh,[d2,d3],20            /* gentler Shading first (test 4): the camera's Shading -> ours whatever else sends this
-                                   * still through the Soft Focus passes (s1 called it after Glow / Halation / Border, so
-                                   * a still with any of them kept the camera's strong Shading) */
- .endif
  .if XB_FX
- movbu (49,a1),d0
+ movbu (SLOT_GLOW,a1),d0
  .else
  clr d0
  .endif
  cmp 0,d0
  bne 2f                           /* Glow / Clarity: the Soft Focus passes (+ CPU grain if Grain) */
  .if XB_HL
- movbu (30,a1),d0                 /* v0.28: the Halation row alone -> the Soft Focus passes too (xb_wt: w 1024, no glow) */
+ movbu (SLOT_HALATION,a1),d0      /* v0.28: the Halation row alone -> the Soft Focus passes too (xb_wt: w 1024, no glow) */
  extb d0
  cmp 0,d0
  bgt 2f
  .endif
  .if XB_BD
- movbu (50,a1),d0                 /* borders: the Border row alone -> the Soft Focus passes too (w 1024: xb_gs draws it) */
+ movbu (SLOT_BORDER,a1),d0        /* borders: the Border row alone -> the Soft Focus passes too (w 1024: xb_gs draws it) */
  extb d0
  cmp 0,d0
  bne 2f                           /* white 1..5 and black -1..-5 (test 3 had bgt: black never got the passes) */
  .endif
- .if XB_SH
- movbu (VG_LVL),d0                /* gentler Shading taken over (xb_sh above): the Soft Focus passes (w 1024) */
- cmp 0,d0
- bne 2f
- .endif
- .if XB_FX
+ .if XB_ART
  ARTB d0
- .else
- clr d0
- .endif
  cmp 0,d0
  bne 3f                           /* an Art Effect */
+ .endif
 5:
- movbu (53,a1),d0                 /* plain: Grain 0..3 -> the camera's own grain (xb_dev) */
+ movbu (SLOT_GRAIN,a1),d0         /* plain: Grain 0..3 -> the camera's own grain (xb_dev) */
  cmp 0,d0
  beq 1f
  .if XB_SHG                        /* v0.24 camera (owner): High grain rebooted the camera; the likely cause is the
-                                   * stock settings getter (AGET) called from the capture pipeline here: off */
+                                   * stock settings getter (aget) called from the capture pipeline here: off */
  /* film test 11 (owner, camera): with Shading on, the camera's grain (its MONO route) made the picture monochrome ->
   * then the CPU grain, as with an Art Effect. (2026-11-18: this comment used to swallow the `mov d1,(4,sp)`; off, XB_SHG 0) */
  add -12,sp
  mov d1,(4,sp)
  mov a1,(8,sp)
- mov 63153,d0                     /* the effective COLOR profile 1..4 (xb_slot found it) */
+ mov KEY_COLOR_PROFILE,d0         /* the effective COLOR profile 1..4 (xb_slot found it) */
  clr d1
  mov 0,a0
  call getter,[d2,d3],12
  extbu d0
  add 911,d0                       /* its Shading: setting 912 + k */
- call AGET,[],4
+ call aget,[],4
  mov (4,sp),d1
  mov (8,sp),a1
  add 12,sp
@@ -225,25 +219,31 @@ xb_cap:
  cmp 0,d0
  bne 2f
  .endif
- movbu (53,a1),d0
+ movbu (SLOT_GRAIN,a1),d0
  cmp 3,d0
  bls 4f
  mov 3,d0
 4:
  movbu d0,(xb_gt)
  bra 1f
+ .if XB_ART
 3:
- movbu (53,a1),d0                 /* Art Effect + Grain: the Soft Focus passes for the CPU grain (w 1024), */
+ movbu (SLOT_GRAIN,a1),d0         /* Art Effect + Grain: the Soft Focus passes for the CPU grain (w 1024), */
  cmp 0,d0
  beq 1f
  bra 1f                           /* ft8: Art Effects take the texture (Grainy Film's list) */
+ .endif
 2:
  or 128,d1
 1:
+ .if XB_OWNOFF
  movbu (xb_ownf),d0               /* v0.25: no Art Effect flags from COLOR k's own settings */
  cmp 0,d0
  bne 6f
+ .endif
+ .if XB_ART
  call xb_art,[],0
+ .endif
 6:
  call xb_rv,[d2,d3],12            /* #65: not on a shot's small extra pictures (Image Review) */
  mov d1,(a2)
@@ -289,83 +289,37 @@ xb_rv:
  mov d2,d1
  ret [d2,d3],12
 
-/* xb_sh (gentler Shading s1, #22, 2026-11-18): `call xb_sh,[d2,d3],20` from xb_cap, a3 = capture, a1 = S, d1 = the
- * flags -> d0 = the level taken over (0: none, the camera's own Shading stays). The current picture mode's Shading
- * (getter key 0xf7c9: the value the camera's capture snapshot 0x603e7f65 copies to capture +37722, and the request
- * builder 0x60553e36 from there to the development's +1752, the level combiner 33's set-up reads) at -5..-1 / 1..5:
- * the capture's copy cleared, so the camera develops this still as with Shading 0, and the level noted for xb_gs
- * (VG_LVL: shading.s vg_run draws our gentler vignette) and counted for the debug log (VG_NT; VG_ND when the capture's
- * byte was not the setting's). The getter is the one xb_slot calls here. Keeps d1, a1, a2, a3. */
-xb_sh:
- mov d1,(4,sp)
- mov a1,(8,sp)
- mov 63433,d0                     /* 0xf7c9: the current picture mode's Shading */
- clr d1
- mov 0,a0
- call getter,[d2,d3],12
- extb d0
- cmp -5,d0
- blt 8f
- cmp 5,d0
- bgt 8f
- cmp 0,d0
- beq 8f
- mov d0,d2
- mov 37722,a0
- add a3,a0
- movbu (a0),d1
- extb d1
- cmp d2,d1
- beq 1f
- mov (VG_ND),d3
- inc d3
- mov d3,(VG_ND)
- /* 0: a burst's later frame (cleared at its first); anything else (test 4, cad): not the copy we expect there, so
-  * this still stays as the camera makes it */
- cmp 0,d1
- bne 8f
-1:
- clr d1
- movbu d1,(a0)                    /* the camera's own Shading off for this still */
- movbu d2,(VG_LVL)
- mov (VG_NT),d3
- inc d3
- mov d3,(VG_NT)
- mov d2,d0
- bra 9f
-8:
- clr d0
-9:
- mov (4,sp),d1
- mov (8,sp),a1
- ret [d2,d3],20
-
 /* live view / movie (record -> development request 0x6046b86c, COLOR, the stock Art Effect gates passed):
- * a2 = request (+12 flags), a3 = record+248, d3 live. Glow only (Clarity is invisible on combiner 12, as Caduceus). */
+ * a2 = request (+12 flags), a3 = record+248, d3 live. Glow and Clarity: the stock Soft Focus pass, as on stills. */
 xb_lv:
  call xb_slot,[d2,d3],12
  cmp 0,a1
  beq 9f
  mov (12,a2),d1
  .if XB_FX
+ .if XB_OWNOFF
  call xb_own,[],0                 /* v0.25: COLOR k's own Glow / Art Effect are not used (no film) */
  cmp 0,d0
  bne 9f
- movbu (49,a1),d0
+ .endif
+ movbu (SLOT_GLOW,a1),d0
  .else
  clr d0
  .endif
- btst 0x80,d0
+ cmp 0,d0
  beq 1f
  or 128,d1
 1:
+ .if XB_ART
  call xb_art,[],0
+ .endif
  mov d1,(12,a2)
 9:
  jmp lv_skip
 
-/* Soft Focus weight (getter 0x605048c1, entered `call ...,[],0`): MDR = return (0x60504edb combiner 11, stills;
- * 0x60504f23 combiner 12), a0 = context, key 11 checked. d0 = w (Q10 weight of the sharp input); stock key 11: 600. */
+/* Soft Focus weight (getter 0x605048c1, entered `call ...,[],0` by the set-ups of combiner 11, stills, and 12, live view:
+ * the same blend with the two inputs' gains the other way round, both signed), a0 = context, key 11 checked. d0 = w (Q10
+ * weight of the sharp input, the blurred one's is 1024 - w); stock key 11: 600. */
 xb_wt:
  mov mdr,d1
  add -8,sp
@@ -375,7 +329,7 @@ xb_wt:
  cmp 0,a1
  beq 8f
  .if XB_FX
- movbu (49,a1),d1
+ movbu (SLOT_GLOW,a1),d1
  .else
  clr d1
  .endif
@@ -388,10 +342,6 @@ xb_wt:
  blt 5f
  cmp 6,d1                         /* Clarity 1..5 */
  bcc 8f
- mov 1024,d0                      /* combiner 12 (live view classes): no negative gain */
- mov (4,sp),a0
- cmp c11_ret,a0
- bne 8f
  add -1,d1
  add d1,d1
  mov xb_cl,a0
@@ -432,9 +382,9 @@ xb_nr:
  add 8,sp
  cmp 0,a1
  beq 9f
- cmp 33049,d1                     /* v0.22 key 0x8119 Sharpness (capture): slot +54 Sharp -5..+2 */
+ cmp KEY_SHARPNESS,d1             /* v0.22 Sharpness (capture): slot +54 Sharp -5..+2 */
  bne 4f
- movbu (54,a1),d0
+ movbu (SLOT_SHARP,a1),d0
  extb d0
  cmp 2,d0
  ble 3f
@@ -445,9 +395,9 @@ xb_nr:
  mov -7,d0                        /* -5 = Off: below every class base, so the gain index is 0 */
  bra 6f
 4:
- cmp 38681,d1
+ cmp KEY_NOISE_FILTER,d1
  bne 5f
- movbu (51,a1),d0                 /* NR 1..4 */
+ movbu (SLOT_NOISE_FILTER,a1),d0  /* NR 1..4 */
  add -1,d0
  cmp 4,d0
  bcc 9f
@@ -456,7 +406,7 @@ xb_nr:
  extb d0
  bra 6f
 5:
- movbu (52,a1),d0                 /* v0.21 VigFix 1: Shading Comp. reads 0 (Off) */
+ movbu (SLOT_VIGFIX,a1),d0        /* v0.21 VigFix 1: Shading Comp. reads 0 (Off) */
  cmp 1,d0
  bne 9f
  clr d0
@@ -617,25 +567,28 @@ xb_rec:                           /* `call xb_rec,[d2,d3],12`, a0 = job -> a1 = 
 
  .set P_DIRTY, 685
  .set P_LPTR, 708
- .set XB_USCLK, 0x98900284        /* glow-shots-1: the camera's us counter (counts down; editor.s USCLK) */
+ .set XB_USCLK, 0x98900284        /* glow-shots-1: the camera's us counter (counts down; grain.s USCLK) */
 xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  movm [d2,d3,a2,a3],(sp)
- add -28,sp                       /* (0) call slot, (4) job, (8) level, (12) result, (16) halation 0..5, (20) border 0..5,
-                                     (24) gentler Shading -5..5 */
+ add -24,sp                       /* (0) call slot, (4) job, (8) level, (12) result, (16) halation 0..5, (20) border 0..5 */
  mov a0,(4,sp)
+ mov (10276,a0),a1                /* #114: only a COLOR job (job+5352 = 11). ART BKT develops its Art Filters while the
+                                     picture mode stays a COLOR with Grain: xb_slot (the camera's picture mode, not the
+                                     job's) gave their Soft Focus passes our grain / Halation / Border / Shading, and the
+                                     camera restarted (owner's camera, 2026-11-27) */
+ cmp 0,a1
+ beq 90f
+ mov (5352,a1),d0
+ cmp 11,d0
+ bne 90f
  clr d0
  mov d0,(16,sp)
  mov d0,(20,sp)
- .if XB_SH
- movbu (VG_LVL),d0                /* gentler Shading: the level xb_cap took over for this still (0 none) */
- extb d0
- .endif
- mov d0,(24,sp)
  call xb_slot,[d2,d3],12
  cmp 0,a1
  beq 90f
  .if XB_HL
- movbu (30,a1),d0                 /* v0.28: the Halation row 1..5 (slot +30; 0 and below: none) */
+ movbu (SLOT_HALATION,a1),d0      /* v0.28: the Halation row 1..5 (slot +30; 0 and below: none) */
  extb d0
  cmp 0,d0
  ble 6f
@@ -655,7 +608,7 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
 6:
  .endif
  .if XB_BD
- movbu (50,a1),d0                 /* borders: the Border row 1..5 white, -1..-5 black (slot +50; 0: none) */
+ movbu (SLOT_BORDER,a1),d0        /* borders: the Border row 1..5 white, -1..-5 black (slot +50; 0: none) */
  extb d0
  cmp 0,d0
  beq 16f
@@ -670,10 +623,12 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  mov d0,(20,sp)
 16:
  .endif
- movbu (53,a1),d0                 /* Grain 1..3 (older 4, 5 -> 3) */
+ movbu (SLOT_GRAIN,a1),d0         /* Grain 1..3 (older 4, 5 -> 3) */
  cmp 0,d0
  beq 91f
- movbu (xb_tx),d1                 /* ft7: this still has a texture (development or conversion pass): no CPU grain */
+ mov (4,sp),a0                    /* this photo's own texture (its job + 8324): no CPU grain. Not xb_tx: the next */
+ mov (10276,a0),a0                /* photo's set-up clears it while this one is still being made (#217) */
+ mov (8324,a0),d1
  cmp 0,d1
  bne 91f
  cmp 3,d0
@@ -696,20 +651,15 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  cmp 0,d1
  bne 10f
  .endif
- .if XB_SH
- mov (24,sp),d1                   /* gentler Shading: a level -> the setup, then vg_run */
- cmp 0,d1
- bne 10f
- .endif
 90:                               /* no grain: the stock setup, as if called directly */
  mov (4,sp),a0
- add 28,sp
+ add 24,sp
  movm (sp),[d2,d3,a2,a3]
- jmp SF_ENT
+ jmp sf_stock
 10:
  mov d0,(8,sp)
  mov (4,sp),a0
- mov SF_ENT,a1
+ mov sf_stock,a1
  calls (a1)
  mov d0,(12,sp)
  clr d2                           /* glow-shots-1: our passes' start (USCLK), 0 = none timed */
@@ -727,6 +677,8 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  beq 14f
  mov a1,(12,sp)
  mov a1,a0
+ mov (20,sp),d1                   /* the Border: no glow drawn under it */
+ mov (4,sp),a1                    /* the job, for its aspect (crop.s cr_asp) */
  call HL_RUN,[d2,d3,a2,a3],124
  mov (4,sp),a0
  call xb_rec,[d2,d3],12
@@ -740,6 +692,9 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  cmp 0,d0
  beq 15f
  mov a1,a0
+ mov (PT_GN),d1                   /* CPU grain runs, for the debug log */
+ inc d1
+ mov d1,(PT_GN)
  call xb_grain,[d2,d3,a2,a3],128
 15:
  .if XB_H0
@@ -749,19 +704,6 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  beq 20f
  mov a1,a0
  call xb_h0,[d2,d3,a2,a3],48
- .endif
- .if XB_SH
- mov (24,sp),d0                   /* gentler Shading: after halation and grain, before the Border (which stays white) */
- cmp 0,d0
- beq 18f
- mov (4,sp),a0
- call xb_rec,[d2,d3],12
- cmp 0,a1
- beq 18f
- mov a1,a0
- mov (24,sp),d0
- call VG_RUN,[d2,d3,a2,a3],104
-18:
  .endif
  .if XB_BD
  mov (20,sp),d0                   /* borders: last, so no glow, halo or grain on the border */
@@ -773,6 +715,7 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  beq 20f
  mov a1,a0
  mov (20,sp),d0
+ mov (4,sp),a1                    /* the job */
  call BD_RUN,[d2,d3,a2,a3],88
  .endif
 20:
@@ -789,9 +732,11 @@ xb_gs:                           /* `calls` (0,sp) = return, a0 = job */
  cmp d1,d2
  bls 21f
  mov d2,(PT_MX)
+ mov (PT_N),d1
+ mov d1,(PT_MN)                   /* which photo that was */
 21:
  mov (12,sp),d0
- ret [d2,d3,a2,a3],44
+ ret [d2,d3,a2,a3],40
 
  .if XB_H0
 /* xb_h0 (v0.28 halation probe h0, experiment): which odd byte of buffer 0x1000 is Cb and which Cr, and whether chroma
@@ -918,6 +863,7 @@ xb_dev:
  movhu (1756,a1),d1               /* ft5: without its own effect: the texture here */
  cmp 0,d1
  bne 9f
+ .if XB_ART
  movbu (xb_tart),d1               /* ft8b: Frame only on Grainy Film's list (on COLOR's it restarted the camera) */
  cmp 5,d1
  bne 4f
@@ -925,6 +871,9 @@ xb_dev:
  cmp 0,d1
  bne 4f
  bra 9f                           /* ft8: its own effect in the development (ft7's conversion-pass texture hung) */
+ .else
+ bra 4f
+ .endif
 2:
  bra 9f
 4:
@@ -1020,24 +969,36 @@ xb_tex:
  call xb_slot,[d2,d3],12
  cmp 0,a1
  beq 9f
- movbu (53,a1),d0                 /* Grain 1..3 */
+ movbu (SLOT_GRAIN,a1),d0         /* Grain 1..3 */
  cmp 0,d0
  beq 9f
- movbu (49,a1),d1                 /* rc2c: Glow / Clarity AND Frame with Grain: the camera wrote no picture (owner,
+ .if XB_ART
+ movbu (SLOT_GLOW,a1),d1          /* rc2c: Glow / Clarity AND Frame with Grain: the camera wrote no picture (owner,
                                      PB081509..511): no texture there -> the CPU grain (slower), as v0.22 */
  cmp 0,d1
  beq 3f
  ARTB d1
  cmp 5,d1
  beq 9f
+ .endif
 3:
- mov a1,a0                        /* better grain g2: the Film Grain strength 1..5 (the level is on) and Grain Size */
- call GS_EFF,[d2,d3,a2],16        /* 0..2 of this COLOR (editor.s gs_eff; uses a0, a1; keeps a2 = the job) */
+ mov a1,a3                        /* black and white (feature/color-processing; editor.s rz_effx bit 2): a grey tile of */
+ mov a1,a0                        /* its own, size + 8 (tg_own, the cache key's 0x88 + size) */
+ call RZ_EFF,[d2,d3,a2],16
+ and 4,d0
+ asl 1,d0
+ movbu d0,(12,sp)
+ mov a3,a0                        /* better grain g2: the Film Grain strength 1..5 (the level is on) and Grain Size */
+ call GS_EFF,[d2,d3,a2],16        /* 0..2 of this COLOR (grain.s gs_eff; uses a0, a1; keeps a2 = the job) */
  inc d1
- movbu d1,(xb_tz)                 /* our tile's size 1..3 (Fine / Medium / Coarse) */
+ movbu (12,sp),d3
+ or d3,d1
+ movbu d1,(xb_tz)                 /* our tile's size 1..3 (Fine / Medium / Coarse), + 8 black and white */
  movbu d0,(xb_tl)                 /* ft9: Glow / Clarity too (Grainy Film's list); g2: the strength (xb_c1e's gains) */
+ .if XB_ART
  ARTB d1
  movbu d1,(xb_tart)
+ .endif
  mov a2,a3
  add 4,a3                         /* the still's parameters */
  movhu (40,a3),d3
@@ -1076,7 +1037,7 @@ xb_tex:
  mov (10280,a2),a0
  mov sp,a1
  add 4,a1
- movbu (xb_tz),d0                 /* g1: while TXGET runs, the builder's tile is ours (editor.s tr_sz / tr_ld) */
+ movbu (xb_tz),d0                 /* g1: while TXGET runs, the builder's tile is ours (grain.s tr_sz / tr_ld) */
  movbu d0,(TG_OWN)
  call TXGET,[d2,d3,a2,a3],28
  clr d1
@@ -1142,7 +1103,7 @@ xb_c1e:
  mov xb_tgain-2,a0
  add d0,a0
  movhu (a0),d1                    /* the texture's Y gain (+148 low half) */
- movhu (10,a0),d0                 /* g1: its Cb / Cr gains (+148 high half, +152; the second input's three gains,
+ movhu (10,a0),d0                 /* g1: its Cb / Cr gains, five entries on (+148 high half, +152; the second input's three gains,
                                      as +96 / +100 are the photo's: combiner cases 0x60504bad / 0x60504c8c) */
  mov d0,(152,a2)
  asl 16,d0
@@ -1166,7 +1127,7 @@ xb_c1e:
 xb_tgain:                         /* g2: Y gain by the Film Grain strength 1..5 (g1, camera: 1024 about today's Med = 3;
                                      today's Low / High about 0.6 / 1.5 of it, so films' Low / Med / High -> 2 / 3 / 5) */
  .hword 400, 650, 1024, 1280, 1536
-xb_tcgain:                        /* Cb / Cr gain: 0.4375 of Y's, as g1 (our tile's chroma sigma 16 -> 7 at 3) */
+                                  /* then five more, the Cb / Cr gain: 0.4375 of Y's, as g1 (our tile's chroma sigma 16 -> 7 at 3) */
  .hword 175, 284, 448, 560, 672
 
 /* xb_wl (ft8): `calls` from s_wl in the work-list builder 0x604b8cf7, a0 = job, before it picks the list by the
@@ -1185,25 +1146,31 @@ xb_wl:                            /* a0 = S (ft8b: the builder's (4,sp)) */
  mov (5352,a2),d0
  cmp 11,d0
  bne 9f
+ .if XB_ART
  movbu d2,(xb_sw)                 /* rj1: only a COLOR job resets it (see xb_su) */
+ .endif
  call xb_slot,[d2,d3],12
  cmp 0,a1
  beq 9f
- movbu (53,a1),d0
+ movbu (SLOT_GRAIN,a1),d0
  cmp 0,d0
  beq 9f
+ .if XB_ART
  ARTB d0                 /* ft9: every Grain still but Star Light (fine on COLOR's list) takes Grainy Film's
                                      list: plain, Shading, Glow / Clarity, Pin Hole, White Edge, Frame */
  cmp 1,d0
  beq 9f
+ .endif
 8:
  mov a3,a0                        /* ft8b: the list is built before the set-up: make the texture now */
  call xb_tex,[d2,d3,a2,a3],32
  mov (8324,a2),d0
  cmp 0,d0
  beq 9f                           /* no texture: keep COLOR's list (Grainy Film's hook would read it) */
+ .if XB_ART
  mov 1,d0
  movbu d0,(xb_sw)
+ .endif
  mov 0x01020068,d2
 9:
  mov d2,d0
@@ -1228,6 +1195,7 @@ xb_wl:                            /* a0 = S (ft8b: the builder's (4,sp)) */
  .set LB_B, 3456
  .set LB_C, 5312
 
+ .if XB_LOG
 xb_sbase:                         /* leaf: a0 = log header -> a3 = current slot or 0. Uses d0 */
  mov (12,a0),d0
  and LB_NSLOT - 1,d0
@@ -1295,6 +1263,7 @@ xb_mark:                          /* `call xb_mark,[d2,d3,a2,a3],20` from xb_cap
 9:
  ret [d2,d3,a2,a3],20
 
+ .endif
 xb_lg:                            /* jmp from xb_dev in the frame of `call s_cl,[d2,a2],12`; a0 = context; d3/a3 live */
  mov a0,a2
  call SEL,[d2,a2],12              /* the stock selector (reads a0) */
@@ -1517,8 +1486,8 @@ xb_lw:                            /* `calls` from ub_save (the half-press save, 
 
 /* xb_own (v0.25): leaf, a1 = slot entry (from xb_slot) -> d0 = 1 when COLOR k shows its own settings (no film
  * selected: P+LIDX+k not 1..5), else 0. Uses d0, a0 only; returns through MDR. */
-xb_own:
  .if XB_OWNOFF
+xb_own:
  mov (xb_pp),a0
  mov a1,d0
  sub a0,d0
@@ -1535,9 +1504,6 @@ xb_own:
  retf [],0
 1:
  mov 1,d0
- retf [],0
- .else
- clr d0                           /* v0.25 rc2: COLOR k's own Glow / Frame have rows now: used */
  retf [],0
  .endif
  .set P_TORG, 820                 /* v0.24: the film block (EDITS.BIN image at +TWO) */
@@ -1594,14 +1560,14 @@ xb_lkh:
  add d3,a0
  clr d0
  movbu d0,(P_LIDX,a0)
- call FACADE,[],4                 /* ... then SetValue(901, the film): fl_set -> fl_sw loads it as built */
+ call facade,[],4                 /* ... then SetValue(901, the film): fl_set -> fl_sw loads it as built */
  mov (a0),a2
  mov (4,a2),a2
  mov (16,sp),d0
  add FV0,d0
  mov d0,a1
  clr d1
- mov 901,d0
+ mov SID_COLOR_MODE,d0
  calls (a2)
  mov 1,d3
  movbu (24,sp),d0
@@ -1667,7 +1633,7 @@ xb_rpre:
  mov (a0),a0
  cmp 0,a0
  beq 9f
- call REFRESH,[d2,d3,a2,a3],68
+ call refresh,[d2,d3,a2,a3],68
  add 4,d3
  cmp 176,d3
  bne 1b
@@ -2582,6 +2548,13 @@ xb_vl:
  movbu (a0),d1
  cmp 0xff,d1
  beq 7f
+ cmp 6,d3                         /* v0.41-a2: the Split toning row's Balance step (the Highlights page with st_bal): */
+ bne 6f                           /* a blank label, no "Tint" (with sp_case's: no "Color", no value) */
+ mov ST_BAL,a0
+ movbu (a0),d0
+ cmp 0,d0
+ beq 6f
+ mov XL_BLANK,d1
  bra 6f
 1:
  cmp 10,d2
@@ -2702,10 +2675,12 @@ xb_vt:                            /* slice 1..10: slot byte, mode, first label, 
  .byte 0,2,0,0                    /* 10 */
 xb_va:                            /* axis 0..6: the page's label, 0xff the stock picture */
  .byte XL_SAT,XL_LUM,XL_HUE,0xff,0xff,XL_TINT,XL_TINT   /* Sat, Lum, Hue, (Extras: xb_vt), (Film), Tint, Tint */
+ .if XB_LOG
 xb_glpath:
  .asciz "C:\\OM3MOD\\GLOG.BIN"
 xb_glmode:
  .asciz "w"
+ .endif
 xb_lpath:
  .asciz "C:\\OM3MOD\\LABELS.BIN"
  .balign 2
@@ -2716,7 +2691,7 @@ xb_tx:                            /* ft1: 1 = xb_su gave this still a texture, 2
 xb_tl:                            /* ft2: that still's Grain level (1 / 3: combiner 1 with key 11, 2: with GF II's key);
                                      g2: its Film Grain strength 1..5 */
  .byte 0
-xb_tz:                            /* g2: that still's grain tile size 1..3 (Grain Size Fine / Medium / Coarse) */
+xb_tz:                            /* g2: that still's grain tile size 1..3 (Grain Size Fine / Medium / Coarse), + 8 black and white */
  .byte 0
 xb_ck:                            /* ft3: 1 = xb_lg answers combiner 1 for this configuration */
  .byte 0
@@ -2724,21 +2699,27 @@ xb_fx1:                           /* ft4: Grain level when combiner 1's set-up g
  .byte 0
 xb_k3:                            /* ft7: 1 = the texture goes to a conversion pass (keep its stage) */
  .byte 0
+ .if XB_OWNOFF
 xb_ownf:                          /* v0.25: 1 = this capture's COLOR shows its own settings (xb_cap) */
  .byte 0
+ .endif
+ .if XB_ART
 xb_sw:                            /* ft8b: 1 = this still got Grainy Film II's work list (xb_wl) */
  .byte 0
 xb_tart:                          /* ft8b: this still's Art Effect (xb_tex) */
  .byte 0
+ .endif
  .balign 4
 xb_rq:                            /* ft2: the development request the texture went to */
  .long 0
 xb_S:                             /* ft1: the last still's context S (xb_su) */
  .long 0
+ .if XB_LOG
 xb_lbuf:                          /* fg1: the log header once its buffers exist, else 0 */
  .long 0
 xb_lhdr:                          /* fg1: log header (fg3: LB_HDR B; +32 the slot buffers) */
  .space LB_HDR
+ .endif
  .balign 2
 xb_gstab:                         /* Grain 1..3 -> S: the camera's Low / Medium / High in grain contrast (v0.21) */
  .hword 28, 68, 112
@@ -2760,14 +2741,16 @@ xb_G:                             /* grain weight by Y, 0..255 (grain/model.py: 
  .byte 229,227,226,224,222,221,219,217,215,214,212,210,209,207,206,204
  .byte 203,202,200,199,198,197,196,195,194,193,193,192,192,191,191,191
  .balign 2
+ .if XB_ART
 xb_ft:                            /* Art Effect id -> job flags: -, Star Light, Pin Hole, -, White Edge, Frame */
  .hword 0, 0x40, 0x400, 0, 0x2000, 0x8000
+ .endif
 xb_gl:                            /* Glow 1..5 -> w (Caduceus bloom LUT) */
  .hword 942, 881, 819, 748, 666
-xb_cl:                            /* Clarity 1..5 -> w > 1024 on combiner 11 (unsharp mask, Caduceus) */
+xb_cl:                            /* Clarity 1..5 -> w > 1024 (unsharp mask, Caduceus) */
  .hword 1100, 1180, 1260, 1340, 1420
 xb_nm:                            /* NR 1 Std, 2 Low, 3 Off, 4 High (v0.23) -> the stills Noise Filter value (stock -2..+1) */
- .byte 0, -1, -2, 1
+ .byte NF_STANDARD, NF_LOW, NF_OFF, NF_HIGH
 
 /* xb_wbc (v0.25 WB grid row): `calls` from wb_draw, d0 = A-B, d1 = G-M (-7..+7) -> a0 = the left cell's picture
  * stream (100 x 76, OSD type 11), d0 = its length, or d0 = 0 (then the firmware shows the camera's WB± picture).
@@ -2825,7 +2808,7 @@ xb_wbc:
  add d0,a1
  bra 3f
 2:
- mov (0x60379740),a0              /* the word at (0x60379740) + 4 x 12545 -> its descriptor {14, 82, 30, ...} */
+ mov (PICTURE_TABLE_PTR),a0       /* the word at (0x60379740) + 4 x 12545 -> its descriptor {14, 82, 30, ...} */
  add 50180,a0
  mov (a0),a0
  cmp 0,a0
@@ -3128,6 +3111,465 @@ xb_wgp:                           /* per glyph: row pointer (+0), width (+20), x
  .long 0, 0, 0, 0, 0
  .long 0, 0, 0, 0, 0
  .long 0, 0, 0, 0, 0
+/* ---- The look in the photo (docs/FORMATS.md "XMP fields").
+ * xb_xmp (+160): the stock JPEG XMP writer is hooked after its packet copy (editor.s s_xmp, 0x60455d39) to call this once per
+ * JPEG with a0 = the 2301-byte packet as copied into the photo (the camera's own packet 0x62a982e6 is not changed). It rewrites the packet from the closing quote of xmp:Rating="N" up to the end marker: our cad: fields
+ * (when COLOR 1..4 is the effective profile) + the stock tail + blank padding; the packet length, the end marker and the
+ * Rating digit stay. Nothing is written when the packet is not a built stock packet (the emulator never builds one).
+ * The fields are a table (`xmp_tab.inc`: build.py, from docs/xmp-fields.json) read by one loop in xb_xfmt, so names, order and offsets are the contract's.
+ * Stores: the packet region [ins, end marker), xb_xrec, its own stack. Calls the editor's pf_capto (as xb_lkd does). */
+xb_pair:                          /* leaf: d0 = the record offset of a pair's low byte (film WB, v = lo + 11 hi, firmware FWENC) -> d0 = v. Uses d0, d1, a0 */
+ mov a2,a0
+ add d0,a0
+ movbu (1,a0),d1
+ extb d1
+ mov d1,d0
+ asl 3,d0                         /* 11 hi without mul (a leaf's return address is in MDR, which mul overwrites) */
+ add d1,d0
+ add d1,d1
+ add d1,d0
+ movbu (a0),d1
+ extb d1
+ add d1,d0
+ retf [],0
+
+xb_put_q:                         /* leaf: append a quote at a3. Uses d0 */
+ mov 34,d0
+ movbu d0,(a3)
+ inc a3
+ retf [],0
+xb_put_str:                       /* leaf: a0 = NUL-ended text -> appended at a3. Uses d0, a0 */
+1:
+ movbu (a0),d0
+ cmp 0,d0
+ beq 2f
+ movbu d0,(a3)
+ inc a3
+ inc a0
+ bra 1b
+2:
+ retf [],0
+xb_put_s:                         /* leaf: d0 = signed byte value -> decimal text at a3 (magnitude capped at 99). Uses d0, d1 */
+ cmp 0,d0
+ bge 1f
+ mov 45,d1                        /* "-" */
+ movbu d1,(a3)
+ inc a3
+ mov d0,d1
+ clr d0
+ sub d1,d0
+1:
+ cmp 99,d0
+ ble 2f
+ mov 99,d0
+2:
+ clr d1
+3:
+ cmp 10,d0
+ blt 4f
+ add -10,d0
+ inc d1
+ bra 3b
+4:
+ cmp 0,d1
+ beq 5f
+ add 48,d1
+ movbu d1,(a3)
+ inc a3
+5:
+ add 48,d0
+ movbu d0,(a3)
+ inc a3
+ retf [],0
+xb_put_h:                         /* leaf: d0 = 20..140 -> d0 * 100 as decimal text at a3 (Kelvin). Uses d0, d1 */
+ cmp 100,d0
+ blt 1f
+ mov 49,d1                        /* "1" */
+ movbu d1,(a3)
+ inc a3
+ add -100,d0
+1:
+ clr d1
+2:
+ cmp 10,d0
+ blt 3f
+ add -10,d0
+ inc d1
+ bra 2b
+3:
+ add 48,d1
+ movbu d1,(a3)
+ inc a3
+ add 48,d0
+ movbu d0,(a3)
+ inc a3
+ mov 48,d1                        /* "00" */
+ movbu d1,(a3)
+ inc a3
+ movbu d1,(a3)
+ inc a3
+ retf [],0
+xb_put_name:                      /* leaf: a0 = look name (NUL-ended) -> at most 15 characters at a3; anything outside
+                                     0x20..0x7e and & < > " ' becomes "_". Uses d0, d1, a0 */
+ mov 15,d1
+1:
+ movbu (a0),d0
+ cmp 0,d0
+ beq 9f
+ cmp 32,d0
+ blt 2f
+ cmp 126,d0
+ bgt 2f
+ cmp 38,d0
+ beq 2f
+ cmp 60,d0
+ beq 2f
+ cmp 62,d0
+ beq 2f
+ cmp 34,d0
+ beq 2f
+ cmp 39,d0
+ bne 3f
+2:
+ mov 95,d0
+3:
+ movbu d0,(a3)
+ inc a3
+ inc a0
+ add -1,d1
+ bne 1b
+9:
+ retf [],0
+xb_memeq:                         /* `call xb_memeq,[d2],8`: a0, a1 = texts, d0 = length -> d0 1 when equal, else 0 */
+ mov d0,d2
+1:
+ movbu (a0),d0
+ movbu (a1),d1
+ cmp d1,d0
+ bne 8f
+ inc a0
+ inc a1
+ add -1,d2
+ bne 1b
+ mov 1,d0
+ ret [d2],8
+8:
+ clr d0
+ ret [d2],8
+
+/* xb_xfmt: `call xb_xfmt,[d2,d3,a2,a3],44`: a0 = packet (2301 B), a1 = an 88-byte record (v2: a 64-byte LOOKS.BIN record
+ * and the 24 bytes of editor.s xm_ext) or 0, d0 = film 0..20,
+ * d1 = the look's name (NUL-ended) or 0 -> d0 1 when the fields were written, 0 when not (no record, little room, or no
+ * built packet: then the packet is left alone, or gets only the stock tail when an earlier shot's fields are in it). Locals (4) packet (8) name (12) ins (16) end
+ * marker (20) result (24) a list's length. The free gap is end marker - ins (d2). */
+xb_xfmt:
+ mov a0,(4,sp)
+ mov a1,a2
+ mov d0,d3
+ mov d1,(8,sp)
+ clr d2
+1:                                /* xmp:Rating=" (the stock packet has it at about +230; its own rating edit tries +230 first, then searches) */
+ mov (4,sp),a0
+ add d2,a0
+ movbu (a0),d0
+ cmp 120,d0
+ bne 2f
+ mov xb_xrat,a1
+ mov 12,d0
+ call xb_memeq,[d2],8
+ cmp 1,d0
+ beq 3f
+2:
+ inc d2
+ cmp 600,d2
+ bne 1b
+ bra 90f
+3:
+ mov (4,sp),a0
+ add d2,a0
+ movbu (13,a0),d0                 /* the closing quote of the rating */
+ cmp 34,d0
+ bne 90f
+ add 14,a0
+ mov a0,(12,sp)                   /* ins */
+ clr d2
+4:                                /* the end marker, first one at or after ins */
+ mov (12,sp),a0
+ add d2,a0
+ mov (4,sp),a1
+ add 2286,a1
+ cmp a1,a0
+ bcc 90f
+ movbu (a0),d0
+ cmp 60,d0
+ bne 5f
+ mov xb_xend,a1
+ mov 15,d0
+ call xb_memeq,[d2],8
+ cmp 1,d0
+ beq 6f
+5:
+ inc d2
+ bra 4b
+6:
+ mov (12,sp),a0
+ add d2,a0
+ mov a0,(16,sp)                   /* end marker */
+ cmp 40,d2
+ bcs 90f                          /* too little room even for the tail: leave the packet alone */
+ mov (12,sp),a3
+ clr d0
+ mov d0,(20,sp)
+ movbu (a3),d1
+ cmp 47,d1                        /* "/": a stock tail starts at ins */
+ beq 11f
+ cmp 32,d1                        /* " ": the fields of an earlier shot */
+ bne 90f                          /* anything else is not a packet we know: leave it alone */
+ cmp 0,a2
+ beq 8f                           /* no look but fields of an earlier shot: back to the stock tail */
+ bra 7f
+11:
+ cmp 0,a2
+ beq 90f                          /* no look and a stock tail: nothing of ours to remove */
+7:
+ cmp XB_XMP_MAX + 48,d2
+ bcs 8f
+ .include "xmp_tab.inc"           /* the namespace is written; xb_xtab = the field table, xb_xpfx = " cad:", XB_XMP_MAX */
+ mov xb_xtab,a0
+ mov a0,(4,sp)                    /* (4) this entry, (12) its record offset, (20) the next entry; d2 = kind */
+20:                               /* entry: kind, offset, NAME=" (NUL-ended; a constant: NAME="value); kinds 1 constant 2 Look 3 Film 4 number 6 half steps 7 WB mode 8 Kelvin, 16 + n a list of n; 0 ends */
+ mov (4,sp),a0
+ movbu (a0),d2
+ cmp 0,d2
+ beq 29f
+ movbu (1,a0),d0
+ mov d0,(12,sp)
+ add 2,a0
+21:
+ movbu (a0),d0
+ inc a0
+ cmp 0,d0
+ bne 21b
+ mov a0,(20,sp)
+ cmp 2,d2                         /* Look: only with a name */
+ bne 22f
+ mov (8,sp),a0
+ cmp 0,a0
+ beq 28f
+ movbu (a0),d0
+ cmp 0,d0
+ beq 28f
+22:
+ cmp 8,d2                         /* Kelvin: only with Custom WB (mode 12 at +61 / +62) */
+ bne 23f
+ mov 61,d0
+ call xb_pair,[],0
+ cmp 12,d0
+ bne 28f
+23:
+ mov xb_xpfx,a0
+ call xb_put_str,[],0
+ mov (4,sp),a0
+ add 2,a0
+ call xb_put_str,[],0             /* NAME=" */
+ mov (12,sp),d0
+ cmp 1,d2                         /* a constant (Version, Body): all in its text */
+ beq 27f
+ cmp 2,d2
+ bne 32f
+ mov (8,sp),a0                    /* Look: the name */
+ call xb_put_name,[],0
+ bra 27f
+32:
+ cmp 3,d2
+ bne 33f
+ mov d3,d0                        /* Film */
+ call xb_put_s,[],0
+ bra 27f
+33:
+ cmp 16,d2
+ bcc 36f
+ cmp 7,d2
+ beq 37f
+ cmp 8,d2
+ beq 38f
+ movbu (d0,a2),d0                 /* 4 number, 6 half steps */
+ extb d0
+ cmp 6,d2
+ bne 35f
+ add d0,d0                        /* the record's code (v >= 0: 2v half steps, v < 0: -2v - 1) -> half steps */
+ cmp 0,d0
+ bge 35f
+ not d0
+35:
+ call xb_put_s,[],0
+ bra 27f
+37:
+ call xb_pair,[],0                /* the film WB mode: the index in the camera's 13 modes */
+ call xb_put_s,[],0
+ bra 27f
+38:
+ call xb_pair,[],0                /* the Custom WB Kelvin: 8000 + 100 v, as K / 100 kept inside 20..140 */
+ add 80,d0
+ cmp 20,d0
+ bge 381f
+ mov 20,d0
+381:
+ cmp 140,d0
+ ble 382f
+ mov 140,d0
+382:
+ call xb_put_h,[],0
+ bra 27f
+36:
+ add -16,d2                       /* a list of n = kind - 16 numbers */
+ mov d2,(24,sp)
+ add a2,d0
+ mov d0,(12,sp)
+ clr d2
+361:
+ mov (12,sp),a0
+ add d2,a0
+ movbu (a0),d0
+ extb d0
+ call xb_put_s,[],0
+ inc d2
+ mov (24,sp),d1
+ cmp d1,d2
+ beq 27f
+ mov 44,d0
+ movbu d0,(a3)
+ inc a3
+ bra 361b
+27:
+ call xb_put_q,[],0
+28:
+ mov (20,sp),a0
+ mov a0,(4,sp)
+ bra 20b
+29:
+ mov 1,d0
+ mov d0,(20,sp)
+8:
+ mov xb_xtail,a0
+ call xb_put_str,[],0
+ mov (16,sp),a0
+ mov 32,d0
+9:
+ cmp a0,a3
+ bcc 10f
+ movbu d0,(a3)
+ inc a3
+ bra 9b
+10:
+ mov (20,sp),d0
+ ret [d2,d3,a2,a3],44
+90:
+ clr d0
+ ret [d2,d3,a2,a3],44
+
+/* xb_xmp (+160): `calls` with a fresh return slot, a0 = the packet as copied into the JPEG (s_xmp); every register kept; d0 = xb_xfmt's result.
+ * The look at this moment = what the capture hooks read: the effective COLOR k (getter 63153) -> pf_capto into xb_xrec; the
+ * selected film (P+LIDX+k = 1..5) -> film 5k + v and its name in the loaded LOOKS.BIN (names at +1312, 16 B each). */
+xb_xmp:
+ movm [d2,d3,a2,a3],(sp)
+ add -44,sp
+ mov a0,(4,sp)                    /* the packet */
+ clr d3
+ mov d3,(8,sp)                    /* name: none */
+ mov d3,(12,sp)                   /* record: none */
+ mov KEY_COLOR_PROFILE,d0
+ clr d1
+ mov 0,a0
+ call getter,[d2,d3],12           /* the getter may use a2 / a3: P is fetched after it */
+ extbu d0
+ add -1,d0
+ cmp 4,d0
+ bcc 5f                           /* not COLOR 1..4 */
+ mov d0,d2                        /* k */
+ call xb_p,[],0
+ cmp 0,a1
+ beq 5f
+ mov a1,a2                        /* P */
+ mov xb_xrec,a3
+ mov 88,d1
+ clr d0
+1:
+ movbu d0,(a3)
+ inc a3
+ add -1,d1
+ bne 1b
+ mov xb_xrec,a3
+ call PF_CAPTO,[d2,d3,a2,a3],28   /* a2 = P, d2 = k, a3 = the scratch record (keeps d2/d3/a2/a3) */
+ call XM_EXT,[d2,d3,a2,a3],20     /* v2: +64..+87 = COLOR k's RGB curves, colour mix, grain strength and size, Channel Swap */
+ mov (EX_RK),d0                   /* the film WB (+59..+62) as the camera has it, taken at the half-press before the shot (ex_live,
+                                     as the photo code does), not the slot's: only when ex_rec holds this COLOR */
+ cmp d2,d0
+ bne 7f
+ mov EX_REC,a0
+ mov a3,a1
+ mov 4,d1
+8:
+ movbu (59,a0),d0
+ movbu d0,(59,a1)
+ inc a0
+ inc a1
+ add -1,d1
+ bne 8b
+7:
+ mov xb_xrec,a0
+ mov a0,(12,sp)
+ mov a2,a0
+ add d2,a0
+ movbu (P_LIDX,a0),d3
+ extb d3
+ cmp 1,d3
+ blt 5f
+ cmp 5,d3
+ bgt 5f
+ mov (P_LPTR,a2),a0
+ cmp 0,a0
+ beq 5f
+ mov d2,d0
+ asl2 d0
+ add d2,d0
+ add d3,d0
+ add -1,d0                        /* r = 5k + v - 1 */
+ mov d0,d1
+ asl 4,d1
+ add 1312,d1
+ add d1,a0
+ mov a0,(8,sp)                    /* the name */
+ add 1,d0
+ mov d0,d3                        /* film = r + 1 */
+ bra 6f
+5:
+ clr d3
+ clr d0
+ mov d0,(8,sp)                    /* no film: no name (the record, if any, stays) */
+6:
+ mov (4,sp),a0
+ mov (12,sp),a1
+ mov d3,d0
+ mov (8,sp),d1
+ call xb_xfmt,[d2,d3,a2,a3],44
+ add 44,sp
+ movm (sp),[d2,d3,a2,a3]
+ rets
+
+ .balign 4
+xb_xrec:                          /* xb_xmp's scratch record: 64 of LOOKS.BIN, 24 of xm_ext (v2) */
+ .space 88
+ .text 1
+xb_xrat:
+ .ascii "xmp:Rating=\""
+xb_xend:
+ .ascii "<?xpacket end=\""
+xb_xtail:
+ .asciz "/>\n </rdf:RDF>\n</x:xmpmeta>\n"
+ .text 0
+
+ .text 1
  .balign 4
 /* #97: the Image Aspect screen's size records for 5:4, XPan, 21:9 (266 B each, the camera's own layout at 0x61577278:
  * u16 ratio, 11 UTF-16 sizes of 24 B), made by firmware/crop.py size_records from the camera's size tables. Data only,

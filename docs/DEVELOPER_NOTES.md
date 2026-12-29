@@ -400,7 +400,7 @@ Stock: OLY_E_147_1100_0000_0000_3.BIN sha 8c133084…696d, main 5e8d376e…7d59.
   owner 2026-11-19: "That works really well") with `firmware/VERSION` "v0.40.2". E1479999.BIN da59432c…4d7b;
   `patch.py --release v0.40.2` makes it byte for byte. The shorter version name moves the code after `lg_ver` (ext13)
   by 24 bytes; nothing else differs.
-- Grain colour g6 (editor.s `tg_bnd`, `tg_vt`, `tg_h6c`, `tg_g4p`; model `research/grain/tile_model.py` G6_C, g6_tile):
+- Grain colour g6 (grain.s `tg_bnd`, `tg_vt`, `tg_h6c`, `tg_g4p`; model `research/grain/tile_model.py` G6_C, g6_tile):
   Cb / Cr made on every band row (g4: every other row, each serving two pixel rows), vertical taps on full rows (Fine /
   Medium 1-1, Coarse 1-3-3-1), horizontal on the 2-px samples (Fine / Medium 1, Coarse 1-6-1); Cr sigma 9 (Cb 16). Y
   as v0.40.1 byte for byte. Cb / Cr rings of 3 rows: work buffer 15,832 B.
@@ -414,11 +414,11 @@ Stock: OLY_E_147_1100_0000_0000_3.BIN sha 8c133084…696d, main 5e8d376e…7d59.
 
 - Firmware: the combined test build's sources (E1479999.BIN 4f7393a5…3ecd, camera-tested 2026-11-19) with
   `firmware/VERSION` "v0.40.1". E1479999.BIN 0df560d2…fd41; `patch.py --release v0.40.1` makes it byte for byte.
-- Grain g4 (editor.s `tg_fill` and friends, ext12 / ext13; model `research/grain/tile_model.py` G4_SIZE): round
+- Grain g4 (grain.s `tg_fill` and friends, ext12 / ext13; model `research/grain/tile_model.py` G4_SIZE): round
   separable filters (Fine 1, Medium 1-3-1, Coarse 1-3-3-1; Cb / Cr at half size, Coarse 1-3-1) instead of the w x w
   box, and rows 128..767 from 40 x 128 px blocks of the 128-row band (some upside down, joins crossfaded) instead of
   full-width strips. Same tile format and levels. Loader end word 0x60fbf000 (GX4-proven reserve).
-- #88 (editor.s `fw_*`, ext13): a film's A-B / G-M is written as the camera's stills WB fine-tune for the film's WB
+- #88 (filmwb.s `fw_*`, ext13): a film's A-B / G-M is written as the camera's stills WB fine-tune for the film's WB
   mode (table 0x615d1944) when the film is picked (`fw_apply` -> `fw_ft`), kept back into the film when it is left
   (`fw_keep` -> `fw_kft`), synced at each half-press (`fw_sync`, the first one of a power-on writes) and when
   Picture Mode opens (`fw_pm`); `wb_get` no longer adds it. A new film set re-applies the on-screen film's WB (`fw_nf`).
@@ -562,7 +562,7 @@ around `cm_go`; `rc_put` writes back only the COLORs `ss_post` leaves (`ss_mask`
 `rc_rec`; Assign › Set copies the mode now (`ss_asg` from `cm_rec`); Assign › Reset goes through facade entry 19
 (`cm_rst`, word 0x60e574c0, stock 0x60b86aaf) and marks the set to be built from the films as built (`ss_rst`); Reset vs
 Hold as the camera's 1880+n. No new hooks; no new settings-manager writes. Details: `research/NOTES.md`,
-`research/per-mode-settings/PLAN.md`.
+`research/notes/2026-11-14-every-setting-kept-per-custom-mode-plan.md`.
 - `firmware/VERSION` "v0.29.5 (per-mode settings, tested)", the same length as p2's: main.bin differs only in that
   string, the code-block tag and the built-in GUIDES copy's CRC / tag (checked, 37 bytes). E1479999.BIN 01ea3d14…;
   `patch.py` makes it by default.
@@ -631,7 +631,7 @@ probe mp1", "Films in camera memory, step 1 (f1)" and "step 2 (f2)").
   byte 0xa32bfb32 is 1 (the return to shooting after a menu / Picture Mode, and the power-off); its checksum and load
   cover the whole image; the camera's items end at offset 0x39465. Probe mp1 (`experiment/m-store-probe`) proved a
   tail write survives two battery pulls on the camera.
-- The user block (`ub_*`, end of `editor.s`, ext12) at M + 0x3A000, 3,912 B: 'OM3U', version 1, CRC-32, generation, a
+- The user block (`ub_*`, `filmsmem.s`, ext12) at M + 0x3A000, 3,912 B: 'OM3U', version 1, CRC-32, generation, a
   ring of 16 film-set identities (CRC-32 of a LOOKS image's bytes 32..), then the LOOKS / EDITS / BUNDLES images.
   `sd_load` calls `ub_bun` (Extras) and `ub_pfl` (in place of pf_load: films from the block, or from the card when new
   or when there is no block; edits from the block after fl_mk2; then `ub_put`); `ed_trig` calls `ub_save` in place of
@@ -639,7 +639,7 @@ probe mp1", "Films in camera memory, step 1 (f1)" and "step 2 (f2)").
   ed_save, fl_save, pf_save and pf_load are unused now. Format: `docs/FORMATS.md`.
 - GUIDES / LABELS / TONES built in: build.py puts them after ext12 in the GX4-proven reserve (0x60f99800..0x60fa26e0)
   and raises the loader's end word 0x60045e9c to 0x60fa3000; `bf_tab` holds their addresses and sizes. editor.ld names
-  the camera's file functions OS_FOPEN / OS_FCLOSE / OS_FSEEK / OS_FTELL / OS_FREAD; `fopen` .. `fclose` in editor.s
+  the camera's file functions OS_FOPEN / OS_FCLOSE / OS_FSEEK / OS_FTELL / OS_FREAD; `fopen` .. `ftell` in filmsmem.s and `fclose` in filmsfile.s
   wrap them (same frames) and serve the three names from the firmware; the code block links to the wrappers.
 - Frames: a function that calls another keeps (0,sp) free (ub_chk / ub_bun / ub_put / vf_new: 20, not 16).
 - om-emu: `session_ed1.mjs` `NV_FILE=` (S-NVRAM: native saves, kept between runs), `poweroff`, `pokep:OFF=HEX`, `WLIVE=1`.
@@ -721,7 +721,7 @@ Details and every test: `research/NOTES.md`, the "v0.27 ..." and "Debug log" sec
   base64url). Spec `docs/PHOTO_CODE.md`; readers `firmware/photocode.py`, `webapp/src/om3.ts`, `devkit/photo-code/`.
 - Debug log (dl7): section 6 loaded to 0x60f99800 (loader word 0x60045e9c, GX3 space), `.ext12` at 0x60f59800;
   `lg_pr` around `ed_trig`; on when `OM3MOD/DEBUG.TXT` exists at the first event of a power-on; `CADLOG.TXT` always
-  4096 B (the camera's fopen "w" does not truncate). Build name from `firmware/VERSION` (this build:
+  4096 B in v0.27, 9216 B now (the camera's fopen "w" does not truncate). Build name from `firmware/VERSION` (this build:
   "v0.27-dev (dial modes 5, photo code 2)", kept so the release is the camera-tested bytes).
 - Firmware `E1479999.BIN` 07032d36…, `GUIDES.BIN` 99473777… (13248 B); `LABELS.BIN` / `TONES.BIN` as v0.26.2;
   `LOOKS.BIN` b03b895a… (Gold 200 / CineStill 800T split on Highlights, from the Control Panel's defaults, fw 26). Optional release extras: `DEBUG.TXT`, `caduceus-om3-photo-code-kit.zip` (attached by the releases workflow).
@@ -854,6 +854,37 @@ Includes the v0.23 Picture Mode rows (never released alone). Full trail: `resear
   unless the COLOR's Shading (setting 912 + k) is not 0, then the CPU route (Shading + key 12 = monochrome, owner test).
 - Space: ext11 (proven 64 KiB) ~60.9 KB used; GUIDES.BIN 14200 B of the 16448 B malloc cap.
 
+## v0.41.1 release (release/v0.41.1: main 6a0178d + VERSION + release/v0.41.1-sd; 2026-12-12)
+
+- Firmware: main's sources (#148 Fn lever per custom mode, camera-tested as lv2) with `firmware/VERSION` "v0.41.1".
+  E1479999.BIN c86e0dfb…a554, CODE.BIN e951a4f6…d12a; emulator suite 340 pass, 0 FAIL (om-emu 88e6502); camera-tested
+  2026-12-12. `patch.py --release v0.41.1` makes it byte for byte.
+- SD card release `releases/v0.41.1-sd/` (sd.json + v0.41.1's patch.json): `patch.py --release v0.41.1-sd` makes the
+  loader firmware dd17db5c… (unchanged since v0.41's SD build), CORE.BIN 66a2cc90…, CADUCEUS.BIN b7da1588…, SDFULL.BIN
+  5b3c0a03…, byte for byte the camera-tested package. `build_sd.py --release-main` takes any release build; v41.s reads
+  the release name from CADUCEUS.BIN and the patch list after its section 6. A `vX-sd` folder is its own GitHub
+  release (releases.yml, never Latest) and patch.py makes only the SD card build from it.
+- SD card release re-issued (2026-12-12, release candidate 1, camera-tested): loader 822767b8… (no OK-held skip),
+  CORE.BIN 81920a76…, CADUCEUS.BIN e613c7f6… (format 2: a word table after the records). The first files restarted
+  the camera when the hooks went in late or with the shutter half-pressed; now the switch-over comes ~1.2 s after
+  power-on, the lock is held 0.5..3 ms (the table stored by a routine run from cached RAM), the shutter button is
+  watched through the load, and SDLOAD.TXT is written only with DEBUG.TXT. v0.41's own sd.json is gone (its SD build
+  switched over the slow way): the SD card build starts with v0.41.1. Trail:
+  `research/notes/2026-12-12-sd-card-v0-41-from-the-card-sl2.md`.
+
+## v0.41 release (release/v0.41: try/v0.41-beta9 a97f4ab + feature/films-file + feature/channel-swap-row; 2026-12-11)
+
+- Firmware: v0.41-rc1's sources (camera-tested 2026-12-11; E1479999.BIN 2ed4fb4f…dc94) with `firmware/VERSION` "v0.41".
+  E1479999.BIN 6cd92c53…3f49, CODE.BIN 786e2c9f…526f; `patch.py --release v0.41` makes them byte for byte. The
+  shorter version name moves the code after `lg_ver`; nothing else differs (same sources).
+- Since v0.41-beta9.1: the Border band preview (#136), one films file (`FILMS.BIN`, `filmsfile.s`; Film ISO's code
+  renamed `CODE.BIN`) and Channel Swap (`swaprow.s`, the colour mix hook, `CURVES.BIN` v2 byte 19). The combined build
+  moved two pointer words to our own routines (0x60e574bc → `cm_asg`, 0x60e90f18 → `cr_oa7`): `hooks.json` updated
+  after review, no new site.
+- The release ships `FILMS.BIN` (the 20 standard films: v0.41-beta9's `LOOKS.BIN` and `CURVES.BIN`, `card/mkfilms.py`)
+  and `CODE.BIN`, not the separate files.
+- Space: .ext12 130,416 / 131,072; .ext13 81,856 / 81,920; .ext14 16,360 / 16,384; .ext15 139,232 / 139,264.
+
 ## v0.40.3 release (try/v0.40.3-beta4 4570636 merged into main; 2026-11-23)
 
 - Firmware: v0.40.3-beta4's sources (camera-tested as test build w1, 2026-11-21; E1479999.BIN 7be6725d…8f16) with
@@ -863,5 +894,52 @@ Includes the v0.23 Picture Mode rows (never released alone). Full trail: `resear
   #97 / #99 / #101 (beta2, beta3), and the separate WB shifts that replace beta3's #99 switch (beta4). Details under
   each test version in `research/NOTES.md`.
 - Known, cosmetic (crombach on #99): on a film with a WB shift the WB menu stars every WB mode, because the film's
-  one shift applies on all of them.
+  one shift applies on all of them. Fixed after v0.42-beta (#208, `fw_star`).
 
+## The look in the photo (#115, iancw)
+
+- Hook `.hook_xmp` 0x60455d39 (the JPEG XMP writer, after it copied the camera's 2301-byte packet into the photo) ->
+  gate `xm_g` (.ext1, SEC_READY) -> `s_xmp` (.ext11) -> code block +160 `xb_xmp` / `xb_xfmt` (xblock.s): the copy at d2
+  gets `cad:` fields after `xmp:Rating`; the camera's own packet (0x62a982e6) is never changed.
+  Field list and ranges: `docs/xmp-fields.json` (generated into `xmp_tab.inc` by `build.py`, which also asserts the text fits and GUIDES.BIN <= 16448 B).
+- GUIDES.BIN 16296 B (152 B left); the built-in files need 4 KiB more, so `.ext13`..`.ext15` start 4 KiB later (`.ext15`'s end unchanged).
+- LookLab: `webapp/src/xmp.ts` (`cadText`, `findXmp`, `readCad`, `lookFromPhoto`); Open reads the cad: fields of a camera JPEG that has no photo code.
+- Tests: `webapp/tests/xmp.test.ts`; `tools/test/emu_test.py` `look-in-photo-formatter-matches-the-contract`, `look-in-photo-hook-writes-the-look`.
+- Details, limits and the camera-only risks: `research/notes/2026-12-14-look-in-photo-xmp-on-main.md`.
+
+## Crop modes built in (#204, feature/crop-built-in, camera-tested on cb1..cb10)
+
+- Image Aspect (setting 269, M + 0x2c2 = `CR_A1`) saves 5 (5:4), 6 (XPan), 7 (21:9) as itself: the 'CR' tag and its
+  restore (cr_sin / cr_sinr / cr_el / cr_hp / cr_rst / cr_chk / cr_sv, hooks 0x60061183 / 0x6006120e) are gone; a crop
+  saved the old way (16:9 + tag) starts once in 16:9. Allowed by the stills rule map (`cr_rmap`) and 269's validator
+  list (`cr_vlist`, also given to RAW / JPEG Edit's 510 / 511).
+- Lists that only know the stock ratios still get the base ratio through `cr_gv` (5 -> 4:3, 6 / 7 -> 16:9); labels
+  still borrow stock slots (`cr_gvl` + `cr_ic`).
+- Hooks added: `hook_crf` 0x61042760 (#197, by feffef), `hook_czl` 0x60c140a6, `hook_csf` 0x610427a0, `hook_cak`
+  0x6129212f, `hook_cam` 0x61291370, `hook_caq` 0x612926ad, `hook_cai` 0x609b3c2c, `hook_cgw` 0x60903ff5, `hook_crp` 0x60046a19, `hook_crx`
+  0x60455cfa, `hook_crl` 0x611509c2; patch sites listed in `tools/test/hooks.json`. What each does and why: PR #210 and the
+  `research/notes/2026-12-1[78]-crop-built-in-*` entries; summary `research/notes/areas/crop.md`.
+- The photo's XMP gets `cad:Crop` from the photo-info block's maker-note AspectRatio (+0x1dc6), so RAW Data Edit's
+  developments carry their own crop (`cr_xmp`, .ext12; `docs/FORMATS.md`).
+- Focus (feffef on #210, camera-tested on cb16, flashed): the AF module's point window is the crop's strip (`cr_afw`), and the
+  target's area has rows of its own with the Digital Tele-converter on and at 5:4 in SH2 (`cr_akt` rows 19..21).
+- Playback (crombach's second review): `.hook_crl` 0x611509c2, the ratio label's choice: `cr_lbs` sets another
+  choice first when the photo's crop shape changed, so stepping XPan / 21:9 (both 16:9's choice) draws the label
+  again. `cr_sdr` logs when its check ran (ms after switch-on).
+- Space after it (with main 9931835 merged in; `cr_xmp` moved from .ext15, which #222 filled, to .ext12): .ext1 1572 /
+  1744, .ext4 1444 / 1776, .ext11 64848 / 65536, .ext12 127992 / 131072, .ext15 134848 / 135168.
+- SD card build (owner's choice: the start-up part in the flashed loader, the rest on the card): `build_sd.py`
+  flashes `crop.SD_TABLES` with the loader (the AF point grids' and the live view display set-up's rows for 5..7,
+  60 B); `cr_sdr` sets the crop again once after the load, told by `cr_sdl`, which only CADUCEUS.BIN's word table sets
+  (sd.json `caduceus_marks`, so `patch.py` makes the same file); started without its card files (no card, no
+  CORE.BIN / CADUCEUS.BIN, a refused load), `loader.s` `sl_crx` sets a crop to 4:3.
+- SD card build, the start-up with XPan / 21:9 saved (2026-12-20): the stock start lays live view out ~0.8 s before
+  the card code is in, and setting Image Aspect again after the load does not make the camera lay it out again
+  (camera: a stretched picture). So the loader image also carries the ids 6 / 7 rows of the size tables (`crop.py`
+  `sd_start_runs`, 89 runs, 800 B, from the release image) and the live view's ratio: the id 6 / 7 cases of the three
+  stock w : h switches (ratioToConvertSize 0x60c0d338, getOutputAspect 0x60c14b6b, the histogram's 0x60bf2d01) changed
+  in place to 65 : 24 and 21 : 9 (`SD_START_CODE`, 12 bytes differ, no code of ours). The card code's records put the
+  stock bytes back as they point the jump tables at its stubs. Camera-tested (scs1, 2026-12-20): the crops are right
+  at switch-on, and video works with a crop set and after a start with a crop saved.
+- `build.py` `CPU3_HOOKS`: hooks in code CPU 3 runs must sit inside one 16-byte cache line (the SD card build writes
+  them while CPU 3 runs and empties only CPU 0's instruction cache); `.hook_csf` moved to 0x610427a0 for it.

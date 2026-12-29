@@ -1,0 +1,38 @@
+name: test
+
+# LookLab and the assembly names. The emulator tests need the official firmware file, never in the repo.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  looklab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+      - run: npm ci
+        working-directory: webapp
+      - run: npm test
+        working-directory: webapp
+      - run: npm run build
+        working-directory: webapp
+
+  asm-names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 -m unittest tools/test/test_check_asm_names.py
+      # On main there is nothing to compare with.
+      - if: github.event_name == 'pull_request'
+        run: python3 tools/test/check_asm_names.py

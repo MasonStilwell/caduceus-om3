@@ -51,7 +51,7 @@ FILMS = [
   dict(sat=1, s_r=3, l_r=-1, s_y=2, h_y=1, s_g=-1, h_g=1, l_g=-1, s_b=2, l_b=-1, h_b=-1, ab=1, con=2, sh=-2, blk=-1, split=('B', 1, 'Y', 1))),
  ('Portra 800', 'neg', 'Kodak Portra 800', "Kodak Portra 800: fast Portra for low light, warmer and richer than 400, with a touch more colour in the reds.",
   dict(ab=2, s_O=1, l_O=1, h_O=-1, s_r=1, s_g=-1, h_g=1, s_b=-1, h_b=1, hl=-1, mid=1, split=('BC', 1, 'O', 1))),
- ('CineStill 800T', 'neg', 'CineStill 800T', "CineStill 800T: tungsten-balanced cinema film for night and city lights; cool, teal-leaning colour with warm skin and glowing reds (no halation: add Glow yourself).",
+ ('CineStill 800T', 'neg', 'CineStill 800T', "CineStill 800T: tungsten-balanced cinema film for night and city lights; daylight turns deep blue, lamp light comes out cool-neutral; teal shadows, rich reds and a red halation glow around bright lights. Best at night and indoors.",
   dict(ab=-2, s_O=1, s_OR=1, s_r=1, h_b=1, s_b=1, h_g=-1, s_g=-1, con=1, sh=-1, hl=-1, blk=1, split=('C', 2, 'O', 2))),
  ('Ektar 100', 'neg', 'Kodak Ektar 100', "Kodak Ektar 100: the finest-grained colour negative, with saturated colour, bold reds, vivid greens and strong, clean blues.",
   dict(sat=2, s_r=1, s_b=1, h_b=-1, s_O=-1, h_O=1, s_g=1, con=1, sh=-1)),
@@ -123,6 +123,8 @@ FILMS = [
   dict(sat=1, s_b=2, s_c=2, s_g=1, s_o=-1, ab=-1, con=1, sh=-1)),
  ('Polachrome', 'slide', 'Polaroid Polachrome', "Polaroid Polachrome: instant 35 mm slide film, dense and contrasty with low, earthy saturation.",
   dict(sat=-3, ab=2, gm=-1, con=2, sh=-2, wht=-1)),
+ ('Aerochrome', 'slide', 'Kodak Aerochrome III', "Kodak Aerochrome: colour infrared film, shot through an orange filter. Green leaves turn magenta-red, reds turn yellow, skies stay deep blue, skin goes pale. Uses Channel Swap R-G (firmware v0.41).",
+  dict()),   # the whole look is the owner's (OWNER below)
  # --- colour negative ---
  ('Portra 160', 'neg', 'Kodak Portra 160', "Kodak Portra 160: the portrait standard, very natural skin, low contrast and smooth, gentle colour.",
   dict(sat=-1, s_g=-1, h_g=1, s_b=-1, con=-1, hl=-1, sh=1)),
@@ -229,7 +231,7 @@ GRADED = {
  'CineStill 800T': dict(hue=[0, 0, 0, 0, -1, -2, 0, 0, 0, 1, 1, 1], light=[0, -1, 1, 0, 0, 0, -1, 1, -1, -1, 0, -1], sat=[0, 2, 0, 0, 0, 0, 3, 1, 0, 0, -2, -1], ab=-1, gm=-2, hl=-1, sh=-1, blk=-1, split=('Y', 0, 'GC', 1)),
  'Ektar 100': dict(hue=[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 0], light=[1, 0, 0, 0, -1, 1, 0, -2, 1, 1, -2, 0], sat=[0, 2, 1, 0, 1, 2, 1, 2, 0, 0, 2, 0], ab=-1, con=1, hl=-2, wht=-1, split=('BC', 1, 'Y', 0)),
  'Ultramax 400': dict(hue=[0, 0, 0, 0, 0, 1, 1, -1, 0, 0, 1, 0], light=[0, -1, 0, 0, 0, -1, -1, 1, 1, 0, 0, 0], sat=[-1, 0, 1, 0, 5, 3, 2, -3, -1, 1, -1, 0], ab=-1, blk=1, split=None),
- 'Pro 400H': dict(hue=[0, 1, 0, 0, -1, 1, 1, 1, 0, 0, -1, 0], light=[1, 1, 0, 0, 0, 0, -2, -2, 0, 0, 0, 0], sat=[-2, 0, 0, 0, 0, -2, 0, 1, 0, 2, 1, -1], ab=-2, hl=-1, sh=2, mid=1, blk=-1, split=None),
+ 'Pro 400H': dict(hue=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -2, 0], light=[0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0], sat=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ab=-1, hl=-1, sh=2, mid=1, blk=-1, split=None),  # chart-graded 2026-12-23 with the measured color model (#205; camera model, not shot)
  'Velvia 50': dict(hue=[0, -1, 1, 0, 0, 0, 0, -1, 0, 2, -1, -2], light=[0, -2, -1, 0, 0, 1, 2, 2, -1, -1, 1, -1], sat=[4, 5, 1, 0, 2, 0, 1, 4, 3, -1, -1, 4], ab=1, con=2, hl=-1, sh=-2, blk=-2, wht=1, split=('BC', 1, 'B', 1)),
  'Superia 400': dict(hue=[0, 0, 0, 0, 0, 1, -1, 1, 0, 1, 0, 1], light=[1, 0, 1, 0, 0, -1, 1, 0, 0, 0, -1, 0], sat=[3, 0, 0, 0, 0, 0, -1, 0, 1, 1, 0, 1], ab=2, hl=2, sh=3, blk=2, split=None),
  'ColorPlus 200': dict(hue=[-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], light=[-1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], sat=[-1, -1, -1, 0, -1, 0, 0, -3, 0, 0, 0, 0], ab=3, gm=1, hl=1, sh=4, mid=1, wht=-2, split=('OR', 1, 'Y', 0)),
@@ -288,7 +290,7 @@ GRADED = {
  'Fujifilm 400': dict(hue=[-1, 0, 0, 0, 0, -1, -1, 0, 0, 1, 2, 1], light=[1, 0, 2, 0, -1, 1, 1, 2, 1, 1, -1, -1], sat=[4, 0, 0, 0, -2, 5, 1, -1, 1, -2, 1, 3], ab=2, con=1, sh=2, mid=1, blk=-1, wht=-1, split=('OR', 1, 'BC', 1)),  # chart-graded 2026-11-13 (camera model, not shot)
  'Natura 1600': dict(hue=[0, 1, 0, 0, -1, -2, 1, 1, 0, 0, 0, 0], light=[0, -1, 1, 0, 0, -1, -1, 0, 2, 1, 1, 0], sat=[-1, 0, 1, -1, 1, -1, 0, -1, 0, 0, 0, -1], con=1, sh=1, mid=1, wht=-1, split=('OR', 1, 'BC', 1)),  # chart-graded 2026-11-13 (camera model, not shot)
  'NHG II 800': dict(hue=[0, 1, 0, 0, 0, -1, 1, 0, 1, -1, 0, 0], light=[0, -1, 0, 0, -2, -2, -1, -1, 0, 0, -1, -1], sat=[0, -1, 0, 0, 0, 3, -1, -2, 1, 0, 1, 1], ab=1, gm=1, sh=2, mid=2, blk=1, split=('O', 1, 'Y', 0)),  # chart-graded 2026-11-13 (camera model, not shot)
- 'NPS 160': dict(hue=[1, 1, 0, 0, -1, -1, 1, 1, 1, 0, 0, -1], light=[0, -1, 2, 0, 0, 1, 0, -1, -1, 0, 0, 0], sat=[-2, 0, 0, 0, 2, -1, 0, 1, 4, -1, -1, -2], ab=1, gm=1, hl=2, sh=2, blk=2, wht=-1, split=None),  # chart-graded 2026-11-13 (camera model, not shot)
+ 'NPS 160': dict(hue=[0, 0, 0, 0, 0, 0, -1, 0, 0, -1, -2, 0], light=[0, 0, 1, 0, 0, 0, 0, 1, 2, 0, 1, 0], sat=[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], hl=2, sh=2, blk=2, wht=-1, split=None),  # chart-graded 2026-12-23 with the measured color model (#205; camera model, not shot)
  'Pro 160S': dict(hue=[0, 0, 0, 0, 1, -1, 0, 2, 0, 0, 0, 1], light=[0, -1, 0, 0, -1, 1, 0, 0, 1, 1, 0, 0], sat=[1, 0, 0, 0, 0, 3, 0, 0, 0, -1, 1, 0], ab=1, gm=2, hl=-1, sh=2, mid=1, split=('G', 1, 'M', 1)),  # chart-graded 2026-11-13 (camera model, not shot)
 }
 # Colour matched (2026-11-13): graded against film scans of a colour chart (camera model; the camera's 20 among them also
@@ -302,9 +304,9 @@ TUNED_SHARP = {'Gold 200': -1}
 # to the films' colour-chart reference (Kodachrome 64 / CineStill 800T: the mix only, to reference-photo statistics);
 # research/NOTES.md "LookLab: RGB curves and colour mix". Not in LOOKS.BIN: the camera's films don't carry them yet.
 CURVES_MIX = {
-    'Pro 400H': ([0, -3, -1, 2, 0], [0, 0, 1, 0, 0], [-1, 1, 0, -1, 0], [1, 1, 0, -1, 0, 1]),
+    'Pro 400H': ([0, -3, 0, 0, 0], [0, -1, 1, 0, 0], [0, -1, 0, -1, 0], [0, 0, 0, -1, 0, 0]),   # #205, 2026-12-23
     'Pro 160S': ([1, -1, -3, -2, -1], [0, -1, 2, 1, -1], [-1, 2, 1, 1, 0], [0, 0, -2, -2, 1, 0]),
-    'NPS 160': ([1, 1, 3, 1, 1], [1, -1, 0, 1, -2], [1, -1, -1, 2, 0], [1, 1, 0, 1, 1, 1]),
+    'NPS 160': ([0, 0, 2, 0, 0], [1, -2, 1, 1, 0], [0, 0, 0, 0, 0], [0, 1, 0, 0, -1, 1]),   # #205, 2026-12-23
     'Provia 100F': ([-1, -4, -4, 2, -2], [1, 1, -1, 2, -1], [2, 0, -3, -1, -3], [0, 0, 2, -1, 1, 0]),
     'Velvia 50': ([-1, 0, -2, 1, 4], [1, 0, -2, 0, 2], [3, 0, -4, 2, -1], [1, 1, 7, 0, 2, -1]),
     'Fujifilm 200': ([0, 1, 3, -1, -5], [1, -1, 2, 0, 1], [-1, -4, -1, -1, 1], [0, 0, -1, -1, 0, 1]),
@@ -322,6 +324,21 @@ CURVES_MIX = {
     'ColorPlus 200': ([0, 1, 0, 0, 1], [-1, 0, 0, -1, 0], [0, -1, 2, 4, 0], [0, 0, -2, -3, -1, 1]),
     'Kodachrome 64': ([0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 1, -1, 0, 0]),   # internet photos
     'CineStill 800T': ([0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [1, -1, 0, -2, 0, 1]),   # internet photos
+}
+
+# The owner's own settings (2026-12-13, sent as a LookLab link: "update/add the following recipes in looklab"): each
+# replaces the whole look (colours, tone, WB, Contrast, split, curves, mix and the v0.28 / v0.41 rows), not just GRADED;
+# Sharp stays SHARP's (owner: "keep the og sharpness settings"). Aerochrome needs Channel Swap R-G (owner: "make sure
+# Aerochrome has the R-G color switch"). CineStill 800T keeps Halation 5: the one film sim with an effect built in
+# (owner, 2026-12-13: "this is an exception for that film sim").
+OWNER = {
+ 'Kodachrome 64': {"hue": [0, -4, -1, 0, 0, 0, 0, 0, -1, 0, 0, 0], "light": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "sat": [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0], "tone": {"highlights": 0, "shadows": -3, "midtones": 1, "blacks": -1, "whites": 0}, "wb": {"a_b": 0, "g_m": -1}, "contrast": 1, "rgb": {"r": [0, 1, 3, 0, -1], "g": [-1, 0, 2, 0, -2], "b": [-2, 1, 3, 0, -2]}, "mix": [-1, -2, 3, 0, -2, 0]},
+ 'Velvia 50': {"hue": [1, 1, -1, 2, 0, 0, -1, -1, 0, 0, -1, -5], "light": [-4, -4, -4, -2, 0, 3, 4, 4, 4, 0, -5, -5], "sat": [5, 5, 5, 4, 4, 4, 4, 2, 0, 2, 4, 5], "tone": {"highlights": 1, "shadows": -3, "midtones": 0, "blacks": -4, "whites": 4}, "wb": {"a_b": 0, "g_m": -1}, "contrast": 0, "rgb": {"r": [-4, 5, 3, 2, 2], "g": [-3, 5, 3, 2, 1], "b": [-3, 5, 3, 2, 1]}, "mix": [0, 0, 2, 1, -1, 0]},
+ 'Gold 200': {"hue": [0, 0, 0, 4, 3, 0, 0, 0, -1, -1, 0, 0], "light": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "sat": [0, 0, 0, 0, 2, 0, 1, 0, 0, -4, 0, -4], "tone": {"highlights": 0, "shadows": -2, "midtones": 2, "blacks": 2, "whites": -6}, "wb": None, "contrast": 0, "split": {"sh_color": 8, "sh": 0, "hl_color": 1, "hl": 0.5}, "rgb": {"r": [0, 5, 5, 0, 0], "g": [0, 2, 3, 0, -1], "b": [0, -2, 1, -2, 0]}, "mix": [0, -2, 2, -1, 0, 0]},
+ 'Portra 400': {"hue": [0, -2, 0, 0, 0, 0, -2, 0, 0, 0, 0, 1], "light": [-5, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3, 0], "sat": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tone": {"highlights": 2, "shadows": -1, "midtones": 2, "blacks": 0, "whites": 5}, "wb": {"a_b": 2, "g_m": 0}, "contrast": 0, "rgb": {"r": [0, -1, 0, 2, 0], "g": [0, 0, 1, 3, 0], "b": [0, 1, 2, 5, 0]}, "mix": [0, 0, 1, 0, -4, -3]},
+ 'Superia 1600': {"hue": [0, -4, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0], "light": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "sat": [0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0], "tone": {"highlights": 0, "shadows": -1, "midtones": 1, "blacks": 0, "whites": 0}, "wb": None, "contrast": 0, "rgb": {"r": [2, 1, 0, 0, 0], "g": [2, 1, -1, -1, 0], "b": [2, 1, -1, -1, 0]}, "mix": [-3, -1, 0, -3, -3, -2]},
+ 'CineStill 800T': {"hue": [0, 0, 0, -2, -5, 0, 0, -2, -3, 0, 0, -1], "light": [0, 0, 0, 0, 0, 3, 0, 0, 0, 0, -4, -4], "sat": [1, 0, 5, 0, 1, 0, 0, 0, 4, 0, 1, 1], "tone": {"highlights": 1, "shadows": 0, "midtones": 1, "blacks": -1, "whites": 1}, "wb": {"a_b": -5, "g_m": 0}, "contrast": -1, "rgb": {"r": [0, -4, 0, 2, 0], "g": [0, -3, 1, 1, 0], "b": [-1, 1, 2, -1, -5]}, "mix": [3, 1, 1, 2, -1, -1], "halation": 5},
+ 'Aerochrome': {"hue": [0, 5, 5, -5, -4, 0, 4, -2, 0, 5, 5, 4], "light": [4, 5, 5, 5, 5, -5, -5, -5, 0, 4, 5, 4], "sat": [-5, 5, 5, 5, 5, 5, -3, -3, -2, 5, 4, -5], "tone": {"highlights": 0, "shadows": 2, "midtones": 1, "blacks": 4, "whites": -7}, "wb": {"a_b": -7, "g_m": 0}, "contrast": 1, "split": {"sh_color": 2, "sh": 0.5, "hl_color": 3, "hl": 2.5}, "rgb": {"r": [-5, -3, 1, 4, 5], "g": [-5, -2, 3, 6, 7], "b": [-5, -2, 1, 3, 3]}, "mix": [-7, -7, -7, -5, -7, 4], "swap": 1, "tone_balance": 2},
 }
 
 def tuned(name, s):
@@ -353,6 +370,11 @@ RECIPES = sys.argv[sys.argv.index('--recipes') + 1] if '--recipes' in sys.argv e
 out = []
 for name, grp, film, desc, recipe in FILMS:
     assert len(name) <= 15 and name.isascii() and name == name.strip(), name
+    if name in OWNER and not RECIPES:
+        o = OWNER[name]
+        out.append({'name': name, 'group': grp, 'film': film, 'desc': desc, **{k: v for k, v in o.items() if v is not None},
+                    'wb': o['wb'], 'sharp': TUNED_SHARP.get(name, SHARP.get(name, 0))})
+        continue
     s = settings(recipe) if RECIPES else tuned(name, settings(recipe))
     cm = {} if RECIPES or name not in CURVES_MIX else CURVES_MIX[name]
     if cm:
@@ -361,11 +383,25 @@ for name, grp, film, desc, recipe in FILMS:
     out.append({'name': name, 'group': grp, 'film': film, 'desc': desc, **s, 'sharp': TUNED_SHARP.get(name, SHARP.get(name, 0)), **({'matched': True} if name in MATCHED else {}), **cm})
 if RECIPES:
     json.dump({'films': out, 'camera': CAMERA}, open(RECIPES, 'w'), separators=(',', ':')); print(len(out), 'recipes'); sys.exit()
+# #172 even hue steps (firmware v0.42 on): every colour gets the same Hue raw a step, OM3_HUE_EVEN, where v0.41 had
+# OM3_HUE_FLAT (webapp/src/preview.ts). GRADED / OWNER keep the numbers made for the v0.41 firmware; each film's hue
+# here is converted so the turn stays the same (as preview.ts hueToEven: round(|v| x flat / even), at least 1, -5..5),
+# the v0.41 numbers kept as hue_flat.
+import math, re
+_pv = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'preview.ts')).read()
+HUE_FLAT, HUE_EVEN = (float(re.search(rf'OM3_HUE_{k} = ([\d.]+)', _pv).group(1)) for k in ('FLAT', 'EVEN'))
+def hue_to_even(hue):
+    return [0 if not v else max(-5, min(5, int(math.copysign(max(1, math.floor(abs(v) * HUE_FLAT / HUE_EVEN + 0.5)), v))))
+            for v in hue]
+if not RECIPES:
+    for f in out:
+        if any(f['hue']):
+            f['hue_flat'] = list(f['hue']); f['hue'] = hue_to_even(f['hue'])
 names = [f['name'] for f in out]
 assert len(set(names)) == len(names), 'duplicate names'
 assert all(k in names and -4 <= v <= 2 for k, v in SHARP.items()), 'SHARP: unknown film or out of range'
 assert all(v in names and k not in names for k, v in ALIASES.items())
-assert set(GRADED) == set(names) and set(TUNED_SHARP) <= set(GRADED), 'GRADED: every film once'
+assert set(GRADED) | set(OWNER) == set(names) and set(OWNER) <= set(names) and set(TUNED_SHARP) <= set(GRADED), 'GRADED: every film once'
 assert MATCHED <= set(names), 'MATCHED: known films'
 assert set(CURVES_MIX) <= set(CAMERA), 'CURVES_MIX: camera films only'
 assert len(CAMERA) == 20 and len(set(CAMERA)) == 20 and all(n in names for n in CAMERA), 'CAMERA: 20 known films'

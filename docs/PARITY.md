@@ -42,7 +42,7 @@ Update this page when either project ships a feature, and regenerate the page wi
 | **Highlights / Midtones / Shadows** | Set by the look on the camera's tone screen | Set by the film; Highlight & Shadow box | Same |  |
 | **Blacks / Whites** | -5..+5 (Extras 6 / 7); camera-tested | -5..+5 (Blk / Wht rows); camera-tested | Same |  |
 | **WB shift A-B / G-M** | -7..+7 (Extras 3 / 4) | -7..+7 (WB grid row, v0.26.1) | Same |  |
-| **Glow / Clarity** | One slider (Extras 2); camera-tested | Glow row (+ Glow, - Clarity); camera-tested | Same |  |
+| **Glow / Clarity** | One slider (Extras 2); camera-tested | Glow / Clarity row (- Glow, + Clarity); camera-tested | Same |  |
 | **Tinted halation** | v0.31: Off / Low / Med / High, Red / Amber; set by the look | Not yet (roadmap: Next) | E-P7 only | Our export turns a halation look into plain glow today. Ours would use the Glow route; keep the same field (effect + tint). |
 | **Split toning** | No (E-P7 notes: portable, 1-2 sessions) | v0.26: Shadows / Highlights pages, 12 colours, -5..+5; camera-tested | OM-3 only | Field already shared (split); the E-P7 keeps it in packs but its card files ignore it. |
 | **Film grain** | v0.27: CPU grain on brightness only, 3-5 s extra per photo, stills; a COLOR profile setting, not part of the look | v0.25: colour grain by the image processor, no extra time; part of the film (film_grain) | Both, different | Biggest difference: speed, colour, and where it lives (profile vs look). The E-P7 notes rate our fast-grain route portable (2-3 sessions). |
@@ -62,7 +62,7 @@ Update this page when either project ships a feature, and regenerate the page wi
 | **Built-in films** | 29 colour + 10 mono (some inspired by other people's recipes, credited) | 20 colour, our own designs, tuned from colour-checker photos; 61 to choose from in the panel | Both, different | Different sets. The E-P7 notes suggest adding our 20 to their library, with credit. |
 | **How a film is picked** | Film page on the colour wheel; one look per COLOR 1-4 slot; name in Picture Mode | FILM 1-20 as entries in the Picture Mode list (5 per COLOR); name as the title | Both, different | Different UI on each body; the look data is the same. |
 | **Changes kept per film** | Each slot keeps its edits (BUNDLES.BIN), * when changed | Each film keeps its edits (EDITS.BIN), * when changed, hold OK = as built | Same | Same idea, different files. |
-| **When films load** | First half-press (retries since v0.31a) | First half-press (v0.26.2 and v0.27 loaded at power-on, from fernandezk26's fork; removed in v0.27.1) | Same | The power-on load could rarely freeze the OM-3 at start-up (`research/NOTES.md`, "Sporadic power-on hang on v0.27"); not a port candidate unless that is understood. |
+| **When films load** | First half-press (retries since v0.31a) | First half-press (v0.26.2 and v0.27 loaded at power-on, from fernandezk26's fork; removed in v0.27.1) | Same | The power-on load could rarely freeze the OM-3 at start-up (`research/notes/2026-11-10-v0-27-buttons-release-plan-and-first-research.md`, "Sporadic power-on hang on v0.27"); not a port candidate unless that is understood. |
 | **Saving to the card safely** | Yes, with a .BAK | Yes: .NEW read back, then .BAK | Same |  |
 | **Super control panel steps through films** | Not found | v0.26.2: dials go COLOR 1-4, FILM 1-20 | OM-3 only |  |
 | **Film name on the shooting screen / viewfinder** | Name in the Picture Mode list | FILM N on the shooting screen and viewfinder | Both, different |  |

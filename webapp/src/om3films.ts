@@ -5,16 +5,21 @@
 import filmsJson from './data/om3films.json';
 import { blankLook, type Look } from './pack';
 import type { RgbCurves } from './curves';
+import { hueStepsNow } from './preview';
 
 export interface Film {
   name: string; group: FilmGroup; film: string; desc: string;
   hue: number[]; light: number[]; sat: number[];
+  hue_flat?: number[];   // #172: the Hue numbers for firmware up to v0.41 (hue: v0.42's even steps, the same turn)
   tone: Look['tone']; contrast: number; wb: { a_b: number; g_m: number } | null;
   sharp: number;   // firmware v0.22 Sharp, the camera's numbers (0 = its normal)
   split?: { sh_color: number; sh: number; hl_color: number; hl: number };   // v0.26 split toning
   matched?: boolean;   // colour matched: graded against film scans of a colour chart (else hand-tuned from descriptions)
   rgb?: RgbCurves;     // the camera's 20 (2026-11-15): RGB curves and colour mix of the regrade (test firmware; not in LOOKS.BIN)
   mix?: number[];
+  swap?: number;          // the owner's films (2026-12-13): Channel Swap 1..5 (Aerochrome: 1, R-G), Tone Balance, Halation
+  tone_balance?: number;
+  halation?: number;
 }
 export type FilmGroup = 'fuji' | 'slide' | 'neg' | 'instant' | 'print';
 export const FILM_GROUPS: [FilmGroup, string][] = [
@@ -43,13 +48,17 @@ export function filmOf(l: Look): Film | undefined {
 export function filmLook(f: Film): Look {
   const l = blankLook('colour', f.name);
   l.origin = FILM_ORIGIN + f.name;
-  l.hue = [...f.hue]; l.light = [...f.light]; l.sat = [...f.sat];
+  l.hue = [...(hueStepsNow() === 'flat' && f.hue_flat ? f.hue_flat : f.hue)];   // #172: the numbers for the chosen firmware
+  l.light = [...f.light]; l.sat = [...f.sat];
   l.tone = { ...f.tone };
   l.advice = { contrast: f.contrast, sharpness: f.sharp ?? 0 };
   l.wb = f.wb ? { ...f.wb } : null;
   if (f.split) l.split = { ...f.split };
   if (f.rgb) l.rgb = { r: [...f.rgb.r], g: [...f.rgb.g], b: [...f.rgb.b] };
   if (f.mix) l.mix = [...f.mix];
+  if (f.swap) l.swap = f.swap;
+  if (f.tone_balance) l.tone_balance = f.tone_balance;
+  if (f.halation) l.halation = f.halation;
   l.notes = f.desc;
   return l;
 }

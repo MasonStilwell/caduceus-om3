@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The film's settings as a short code in a JPEG's UserComment (v0.27, editor.s ex_cd1; spec docs/PHOTO_CODE.md):
+"""The film's settings as a short code in a JPEG's UserComment (v0.27, photofilm.s ex_cd1; spec docs/PHOTO_CODE.md):
 "Caduceus FILM n Name om3.1.<43 characters>".
 
 om3.1 = a 64-byte LOOKS.BIN record of the film (card/mkprofiles.py; webapp/src/om3.ts profilesBin), one nibble
@@ -28,6 +28,11 @@ om3.2 (2026-11-24, owner: a new code that carries every Picture Mode row; the Us
                 bits 3..4 Grain Size 0 Fine, 1 Medium, 2 Coarse. Bit 7 clear (a film as built) or value 51 = 0 (Off):
                 the level's strength (Low 2, Medium 3, High 5), Medium.
 A longer code (more groups of 4 characters) may come: read the bytes you know. decode() reads both codes.
+om3.2 with Channel Swap (2026-12-14, owner: extend om3.2, no new version): 64 characters = 48 bytes. Byte 45 = the
+Color Channels value: 0 Off, 1 R-G, 2 G-B, 3 R-B, 4 GBR, 5 BRG, 6 B&W, 7 to 14 B&W with a Color Filter: Yellow, Orange,
+Red, Green, Yellow-Green, Magenta, Blue, Cyan, and for B&W bits 4..5 the filter's level (0 Off to 3) XOR 2, so the
+camera's own level +2 adds nothing. Bytes 46 / 47 spare (0). A 60-character code (v0.41 .. v0.41.1) has no Channel Swap:
+Off. (With a B&W choice the spare curve value 1 holds the filter byte's low 4 bits: still not to be read.)
 """
 import base64
 
@@ -35,6 +40,8 @@ PREFIX = 'om3.1.'
 PREFIX2 = 'om3.2.'
 POINTS = [0, 2, 3, 4, 5]          # om3.2: a curve's 5 points among its 6 values
 GRAIN_SIZES = ['Fine', 'Medium', 'Coarse']
+SWAPS = ['Off', 'R-G', 'G-B', 'R-B', 'GBR', 'BRG', 'B&W', 'B&W Yellow', 'B&W Orange', 'B&W Red', 'B&W Green', 'B&W Yellow-Green',
+         'B&W Magenta', 'B&W Blue', 'B&W Cyan']            # byte 45 & 15
 LEVEL_STRENGTH = [0, 2, 3, 5]    # value 51's level -> Film Grain strength (the camera's gs_dv)
 UNSIGNED = {36, 49, 50, 51, 53, 55, 57, 63}   # v0.40: 48 (the Border) is signed
 WB_MODES = ['Auto', 'Sunny', 'Shade', 'Cloudy', 'Incandescent', 'Fluorescent', 'Underwater', 'Flash',
@@ -47,15 +54,21 @@ def encode(rec: bytes) -> str:
     return PREFIX + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
 
-def encode2(rec: bytes, curves=None, mix=None, grain=None, size='Medium') -> str:
+def swap_ok(v: int) -> bool:
+    """Byte 45 in range: 0..5, or black and white 6..14 | (level XOR 2) << 4."""
+    return v < 6 or v < 0x40 and 6 <= v & 15 < len(SWAPS)
+
+
+def encode2(rec: bytes, curves=None, mix=None, grain=None, size='Medium', swap=0) -> str:
     """om3.2. rec: the 64 values; curves: {'r': 5 values, 'g': ..., 'b': ...} (missing = flat); mix: 6 values; grain:
-    the Film Grain strength 1..5, or None for not given (then size is not written either)."""
+    the Film Grain strength 1..5, or None for not given (then size is not written either); swap: the Channel Swap
+    value (swap_ok). 64 characters."""
     nib = [b & 15 for b in rec[:64]] + [0] * 18 + [v & 15 for v in (mix or [0] * 6)]
     for k, c in enumerate('rgb'):
         for p, v in zip(POINTS, (curves or {}).get(c, [0] * 5)):
             nib[64 + 6 * k + p] = v & 15
     g = 0 if grain is None else 0x80 | GRAIN_SIZES.index(size) << 3 | grain
-    data = bytes((nib[2 * k] << 4) | nib[2 * k + 1] for k in range(44)) + bytes([g])
+    data = bytes((nib[2 * k] << 4) | nib[2 * k + 1] for k in range(44)) + bytes([g, swap, 0, 0])
     return PREFIX2 + base64.urlsafe_b64encode(data).decode()
 
 
@@ -73,17 +86,19 @@ def _body2(code: str):
 
 
 def extras(code: str) -> dict:
-    """-> {'curves': {'r','g','b': 5 values}, 'mix': 6 values, 'grain': strength 0..5, 'size': name}; an om3.1 code
-    gives flat curves, no mix, its level's strength and Medium."""
+    """-> {'curves': {'r','g','b': 5 values}, 'mix': 6 values, 'grain': strength 0..5, 'size': name, 'swap': the
+    Color Channels value (swap_ok)}; an om3.1 code gives flat curves, no mix, its level's strength, Medium and 0; a
+    60-character om3.2 code gives swap 0."""
     rec, b = decode(code), _body2(code)
     level = LEVEL_STRENGTH[min(rec[51], 3)]
     if b is None:
-        return {'curves': {c: [0] * 5 for c in 'rgb'}, 'mix': [0] * 6, 'grain': level, 'size': 'Medium'}
+        return {'curves': {c: [0] * 5 for c in 'rgb'}, 'mix': [0] * 6, 'grain': level, 'size': 'Medium', 'swap': 0}
     x = [v if v < 8 else v - 16 for y in b[32:44] for v in (y >> 4, y & 15)]
     g = b[44] if b[44] & 0x80 and rec[51] else 0
     return {'curves': {c: [x[6 * k + p] for p in POINTS] for k, c in enumerate('rgb')}, 'mix': x[18:24],
             'grain': g & 7 if 1 <= g & 7 <= 5 else level,
-            'size': GRAIN_SIZES[(g >> 3) & 3] if g and (g >> 3) & 3 < 3 else 'Medium'}
+            'size': GRAIN_SIZES[(g >> 3) & 3] if g and (g >> 3) & 3 < 3 else 'Medium',
+            'swap': b[45] if len(b) > 45 and swap_ok(b[45]) else 0}
 
 
 def decode(code: str) -> bytes:

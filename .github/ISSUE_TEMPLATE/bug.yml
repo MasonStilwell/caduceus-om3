@@ -9,8 +9,8 @@ body:
     id: version
     attributes:
       label: Caduceus version
-      description: The version you installed, for example v0.29 (the debug log also shows it).
-      placeholder: v0.29
+      description: The version you installed, for example v0.41 (the debug log and the camera's Firmware Version page show it).
+      placeholder: v0.41
     validations:
       required: true
   - type: textarea
@@ -29,4 +29,4 @@ body:
     id: log
     attributes:
       label: Debug log
-      description: If you made one, drag OM3MOD/CADLOG.TXT from the card here (see the link at the top for how).
+      description: If you made one, drag OM3MOD/CADLOG.TXT from the card here, and OM3MOD/CADPREV.TXT if it is there (see the link at the top for how).

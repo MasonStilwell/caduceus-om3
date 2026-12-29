@@ -6,34 +6,45 @@
  * - Kept in M at +0x3BE20 (after 'OM3R', before +0x3C000), the file's 432 bytes as they are, so any card works
  *   afterwards. cv_load (the films' load: the early load or the first half-press, no card) -> ck_load: the copy in M,
  *   when valid, gives ck_bi. lg_pr -> ck_card at the first half-press with a card: C:\OM3MOD\CURVES.BIN, taken when
- *   valid and not the copy in M (ck_wr, as ub_wr: only while the camera is not saving M; else ck_pend, retried at the
- *   next shutter event); then ck_bi again (el_card may have brought new films).
+ *   valid, not the copy in M and matching at least one film the camera has (#125) (ck_wr, as ub_wr: only while the
+ *   camera is not saving M; else ck_pend, retried at the next shutter event); then ck_bi again (el_card may have
+ *   brought new films).
  * - ck_bi[j] = the entry's values when its check equals film j's LOOKS record's CRC-32, else zero.
  * - A slot (cv_ram: 18 curve values, 6 mix, its byte 24 the flags, 25 zero) follows its film's built-in for each part
  *   whose flag is set: bit 0 the curves, bit 1 the mix, bit 7 the flags are set (a slot from test 8 or older has none:
  *   its parts that are all zero follow). ck_fix puts the built-in into the following parts whenever a slot becomes
  *   COLOR k's (cv_rec -> ck_rec, cv_sget, the load, a new file); an edit makes the part the user's own (ck_own); the
  *   RGB / Mix row's reset makes it follow again (ck_zp). The '*'s compare with the film's built-in (ck_kset, ck_jset,
- *   ck_star). With no valid file in M (ck_have 0) none of this runs: as test 8, built-in = flat. */
+ *   ck_star). With no valid file in M (ck_have 0) none of this runs: as test 8, built-in = flat.
+ * - Card grain (CURVES.BIN v2, owner 2026-12-01: "it does not export everything (like grain)"): an entry's byte 18 is
+ *   the film's own G (Film Grain strength, Grain Size, Halation Radius: 0, or 0x80 | radius << 5 | size << 3 |
+ *   strength, as the slot's G byte +25), ck_bi[j] +24. G is a third part that follows the built-in: flag bit 2 (bit 6:
+ *   the flags know bit 2; flags from older firmware learn it from G, 0 = follows). An edit on the Film Grain, Grain
+ *   Size or Halation Radius row makes it the user's own (ck_gst); the whole-profile reset makes it follow (gs_zk ->
+ *   ck_zx). The rows' '*' / Reset guide (gs_def, rz_def) and the film's '*' compare with it. v1 files: G 0, as before. */
  .set CK_C, 0x6295c520            /* M image 0x62920700 + 0x3BE20 */
  .set CK_U, 0xa295c520
  .set CK_LEN, 432
  .set CK_MAGIC, 0x4b334d4f        /* "OM3K" */
- .set CK_BSZ, 24                  /* a film's built-in: its 18 curve values (as a slot), then its 6 mix values */
+ .set CK_BSZ, 26                  /* a film's built-in: its 18 curve values (as a slot), its 6 mix values, then (card
+                                     grain) its G, then its Channel Swap 0..5 */
 
 .section .ext11,"ax"
 
 /* ck_valid: `call ck_valid,[d2,d3,a2,a3],20`, a0 = a 432-byte image (4-aligned) -> d0 1 when it is a valid CURVES.BIN:
- * magic, version 1, length 432, count 20, zero bytes zero, CRC, every nibble -7..+7 (not 8) and the 16th 0, every
- * mix value -7..+7. Uses d0, d1, a0, a1. */
+ * magic, version 1 or 2, length 432, count 20, zero bytes zero, CRC, every nibble -7..+7 (not 8) and the 16th 0, every
+ * mix value -7..+7; byte 18 zero in v1, in v2 0 or a G (bit 7, strength 0..5, size 0..2). Uses d0, d1, a0, a1. */
 ck_valid:
  mov a0,a2
  mov (a2),d0
  cmp CK_MAGIC,d0
  bne 8f
- mov (4,a2),d0                    /* u16 1 | u16 432 */
+ mov (4,a2),d0                    /* u16 1 | u16 432; card grain: or u16 2 */
  cmp 0x01b00001,d0
+ beq 0f
+ cmp 0x01b00002,d0
  bne 8f
+0:
  movhu (12,a2),d0
  cmp 20,d0
  bne 8f
@@ -84,9 +95,39 @@ ck_valid:
  inc d2
  cmp 18,d2
  bcs 4b
- movhu (18,a3),d0
+ movbu (19,a3),d0                 /* Channel Swap: 0..5, or 6 + a filter byte (v2 only; 0 in v1) */
  cmp 0,d0
- bne 8f
+ beq 6f
+ cmp 6,d0
+ bcs 7f
+ cmp 0x40,d0
+ bcc 8f
+ and 15,d0                        /* black and white: 6..14 */
+ cmp 6,d0
+ bcs 8f
+ cmp 15,d0
+ beq 8f
+7:
+ movbu (4,a2),d1
+ cmp 1,d1
+ beq 8f
+6:
+ movbu (18,a3),d0                 /* card grain: G */
+ cmp 0,d0
+ beq 5f
+ movbu (4,a2),d1
+ cmp 1,d1
+ beq 8f                           /* v1: zero */
+ btst 0x80,d0
+ beq 8f
+ mov d0,d1
+ and 7,d1
+ cmp 6,d1
+ bcc 8f
+ and 0x18,d0
+ cmp 0x18,d0
+ beq 8f
+5:
  add 20,a3
  add -1,d3
  bne 2b
@@ -158,6 +199,18 @@ ck_mk:
  add 12,a1
  mov 6,d1
  call ck_cpb,[],0
+ movbu (a1),d0                    /* card grain: then the entry's G (0 in v1) */
+ movbu d0,(a0)
+ movbu (1,a1),d0                  /* Channel Swap: then its Channel Swap (0 in v1) */
+ clr d1                           /* black and white (6 up): 6 at +25, the filter byte at +1 (as a slot keeps them) */
+ cmp 6,d0
+ bcs 4f
+ mov d0,d1
+ add -6,d1
+ mov 6,d0
+4:
+ movbu d0,(1,a0)
+ movbu d1,(-23,a0)
 5:
  inc d2
  cmp 20,d2
@@ -254,11 +307,12 @@ ck_cpb:
  ret [],0
 
 /* ck_fl: `call ck_fl,[d2],8`, a2 = a slot -> d0 = its flags; a slot from test 8 or older (bit 7 clear): bit 7 and
- * the bits of its parts that are all zero. Uses d0, d1, a0. */
+ * the bits of its parts that are all zero. Card grain: flags without bit 6 (older firmware) get it, and bit 2 (G
+ * follows) when G is 0. Uses d0, d1, a0. */
 ck_fl:
- movbu (24,a2),d0
- btst 0x80,d0
- bne 9f
+ movbu (24,a2),d2
+ btst 0x80,d2
+ bne 3f
  mov 0x80,d2
  mov a2,a0
  mov 18,d1
@@ -272,11 +326,18 @@ ck_fl:
  mov 6,d1
  call ck_nz,[],0
  cmp 0,d0
- bne 2f
+ bne 3f
  or 2,d2
-2:
+3:
+ btst 0x40,d2
+ bne 4f
+ or 0x40,d2
+ movbu (25,a2),d0
+ cmp 0,d0
+ bne 4f
+ or 4,d2
+4:
  mov d2,d0
-9:
  ret [d2],8
 
 /* ck_fix: `call ck_fix,[d2,d3,a2,a3],20`, a2 = a slot, a3 = its film's built-in: the parts that follow it <- it, the
@@ -289,10 +350,12 @@ ck_fix:
  mov d0,d2
  btst 1,d2
  beq 1f
+ movbu (1,a2),d3                  /* black and white: the filter (+1) goes with the mix, not the curves */
  mov a2,a0
  mov a3,a1
  mov 18,d1
  call ck_cpb,[],0
+ movbu d3,(1,a2)
 1:
  btst 2,d2
  beq 2f
@@ -302,7 +365,18 @@ ck_fix:
  add 18,a1
  mov 6,d1
  call ck_cpb,[],0
+ and 0xc7,d2                      /* Channel Swap: the Channel Swap goes with the mix (flags bits 3..5) */
+ movbu (25,a3),d0
+ asl 3,d0
+ or d0,d2
+ movbu (1,a3),d0                  /* black and white: and its filter */
+ movbu d0,(1,a2)
 2:
+ btst 4,d2                        /* card grain: G */
+ beq 3f
+ movbu (24,a3),d0
+ movbu d0,(25,a2)
+3:
  movbu d2,(24,a2)
 9:
  ret [d2,d3,a2,a3],20
@@ -392,24 +466,54 @@ ck_rec:
 
 /* ck_kset <- cv_kset (`call cv_kset,[d2,d3,a2,a3],20`, d2 = k: fl_live, the film's '*') -> d0 1 when COLOR k's
  * curves or mix differ from its film's built-in. ck_jset <- cv_jset (d0 = EDITS record r: fl_fch) -> d0 1 when a
- * part of ed[r] that does not follow differs from film r's built-in. Without a file the built-in is zero: as before. */
+ * part of ed[r] that does not follow differs from film r's built-in. Without a file the built-in is zero: as before.
+ * ck_k0 (as cv_kset; ed_pmod): against zero, for COLOR k's own settings. fl_sw asks with the next film already
+ * selected, so never through ck_bik. */
+ck_k0:
+ mov ck_zero,a3
+ bra 1f
 ck_kset:
  mov d2,d0
  call ck_bik,[],4
  mov a0,a3
+1:
  mov d2,d0
  call cv_lk,[],0
+ mov a0,a2
+ movbu (a2),d0
+ movbu (a3),d1
+ cmp d1,d0
+ bne 8f
+ movbu (24,a2),d1                 /* the black and white filter (+1) counts only while black and white is on */
+ call sw_of,[],0
+ cmp 6,d0
+ bne 2f
+ movbu (1,a2),d0
+ movbu (1,a3),d1
+ cmp d1,d0
+ bne 8f
+2:
+ mov a2,a0
+ add 2,a0
  mov a3,a1
- mov CK_BSZ,d1
+ add 2,a1
+ mov 22,d1
  call ck_cmp,[d2],8
  cmp 0,d0
  bne 9f
  mov d2,d0                        /* better grain g2: a Film Grain strength / Grain Size of its own (G, the slot's spare
-                                     byte +25, not 0) counts too */
+                                     byte +25) counts too; card grain: G other than the film's */
  call cv_lk,[],0
  movbu (25,a0),d0
- cmp 0,d0
+ movbu (24,a3),d1
+ sub d1,d0
+ bne 8f
+ movbu (24,a0),d1                 /* Channel Swap: a Channel Swap other than its film's counts too */
+ call sw_of,[],0
+ movbu (25,a3),d1
+ sub d1,d0
  beq 9f
+8:
  mov 1,d0
 9:
  ret [d2,d3,a2,a3],20
@@ -431,9 +535,17 @@ ck_jset:
  clr d3
  btst 1,d2
  bne 2f
+ movbu (a2),d0                    /* the curves without value 1, the black and white filter */
+ movbu (a3),d1
+ cmp d1,d0
+ beq 1f
+ mov 1,d3
+1:
  mov a2,a0
+ add 2,a0
  mov a3,a1
- mov 18,d1
+ add 2,a1
+ mov 16,d1
  call ck_cmp,[d2],8
  or d0,d3
 2:
@@ -446,16 +558,33 @@ ck_jset:
  mov 6,d1
  call ck_cmp,[d2],8
  or d0,d3
+ mov d2,d1                        /* Channel Swap: with the mix, a Channel Swap other than its film's */
+ call sw_of,[],0
+ movbu (25,a3),d1
+ cmp d1,d0
+ bne 7f
+ cmp 6,d0
+ bne 3f
+ movbu (1,a2),d0                  /* black and white: or another filter */
+ movbu (1,a3),d1
+ cmp d1,d0
+ beq 3f
+7:
+ mov 1,d3
 3:
- movbu (25,a2),d0                 /* better grain g2: a saved Film Grain strength / Grain Size (G != 0) counts too */
- cmp 0,d0
+ btst 4,d2                        /* better grain g2: a saved Film Grain strength / Grain Size counts too; card grain:
+                                     G that does not follow, other than the film's */
+ bne 4f
+ movbu (25,a2),d0
+ movbu (24,a3),d1
+ cmp d1,d0
  beq 4f
  mov 1,d3
 4:
  mov d3,d0
  ret [d2,d3,a2,a3],20
 
-/* ck_star: `call ck_star,[d3,a2,a3],16` (cv_star, mx_star: the RGB / Mix row's '*' and Reset guide), d0 = k, d1 = 0
+/* ck_star: `call ck_star,[d3,a2,a3],16` (b5_star, mx_star: the H&S / Mix row's '*' and Reset guide), d0 = k, d1 = 0
  * the curves, 1 the mix -> d2 1 when that part of COLOR k is its film's built-in. Uses d0, d1, a0, a1, MDR. */
 ck_star:
  mov d0,d3
@@ -465,30 +594,41 @@ ck_star:
  mov d3,d0
  call cv_lk,[],0
  mov a3,a1
- mov 18,d1
  mov a2,d0
  cmp 0,d0
  beq 1f
  add 18,a0
  add 18,a1
  mov 6,d1
-1:
+ bra 3f
+1:                                /* the curves without value 1, the black and white filter (Channel Swap's) */
+ movbu (a0),d0
+ movbu (a1),d1
+ cmp d1,d0
+ bne 4f
+ add 2,a0
+ add 2,a1
+ mov 16,d1
+3:
  call ck_cmp,[d2],8
  mov 1,d2
  cmp 0,d0
  beq 2f
+4:
  clr d2
 2:
  ret [d3,a2,a3],16
 
 /* ck_zk <- cv_zk, ck_mzk <- mx_zk (`call cv_zk,[d2],8`, d0 = k: the RGB / Mix page's reset, e_rst): COLOR k's curves
- * (mix) zero as before; with a file they follow the film's built-in again. ck_zp: d0 = k, d1 = the part's bit. */
+ * (mix) zero as before; with a file they follow the film's built-in again. Card grain: gs_zk (e_rst) jumps to ck_zx
+ * with d1 = 4: G, and without a file the Channel Swap with its filter. ck_zp: d0 = k, d1 = the part's bit. The curves'
+ * part keeps the black and white filter (+1). */
 ck_zk:
  mov 1,d1
- bra 1f
+ bra ck_zx
 ck_mzk:
  mov 2,d1
-1:
+ck_zx:
  call ck_zp,[d2,d3,a2,a3],20
  ret [d2],8
 ck_zp:
@@ -496,11 +636,20 @@ ck_zp:
  mov d1,d3
  call cv_lk,[],0
  mov a0,a2
- mov 18,d1
  btst 1,d3
- bne 1f
+ beq 5f
+ clr d0
+ movbu d0,(a0)
+ add 2,a0
+ mov 16,d1
+ bra 1f
+5:
  add 18,a0
  mov 6,d1
+ btst 2,d3
+ bne 1f
+ add 7,a0                         /* card grain: G (+25) */
+ mov 1,d1
 1:
  clr d0
 2:
@@ -510,7 +659,15 @@ ck_zp:
  bne 2b
  movbu (ck_have),d0
  cmp 0,d0
+ bne 4f
+ btst 4,d3
  beq 9f
+ movbu d0,(1,a2)
+ movbu (24,a2),d0
+ and 0xc7,d0
+ movbu d0,(24,a2)
+ bra 9f
+4:
  call ck_fl,[d2],8
  or d3,d0
  movbu d0,(24,a2)
@@ -538,6 +695,22 @@ ck_own:
 9:
  ret [d2,d3,a2,a3],20
 
+/* ck_gst: `call ck_gst,[a2],8` (card grain; rz_wr and rz_gk, the Film Grain, Grain Size and Halation Radius rows'
+ * store), a0 = &G (live[k] +25), d1 = G: G <- d1; with a file it is the user's own from now on (flag bit 2 off, as
+ * ck_own). Uses d0, d1, a0. */
+ck_gst:
+ movbu d1,(a0)
+ movbu (ck_have),d0
+ cmp 0,d0
+ beq 9f
+ mov a0,a2
+ add -25,a2
+ call ck_fl,[d2],8
+ and 0xfb,d0
+ movbu d0,(24,a2)
+9:
+ ret [a2],8
+
 /* ck_load: `call ck_load,[d2,d3,a2,a3],20` from cv_load (once a power-on, the films just in), a2 = P: the copy in M,
  * when valid, -> ck_bi, COLOR 1..4 follow it; the card pass due. Reads M only. */
 ck_load:
@@ -555,8 +728,9 @@ ck_load:
  ret [d2,d3,a2,a3],20
 
 /* ck_card: `call ck_card,[d2,d3,a2,a3],24` from lg_pr (every shutter event, HLS task): a held-back write; once, at
- * the first shutter event with the films in and a card: C:\OM3MOD\CURVES.BIN, taken when valid and new (ck_st 1),
- * the same as the copy (2), not valid (3), none (0); then ck_bi from what the camera has now. */
+ * the first shutter event with the films in and a card: C:\OM3MOD\CURVES.BIN, taken when valid, new and matching at
+ * least one film the camera has now (ck_st 1), the same as the copy (2), not valid (3), none (0), valid and new but
+ * matching none of the films (4, #125: not taken, the copy in M stays); then ck_bi from what the camera has now. */
 ck_card:
  movbu (ck_pend),d0
  cmp 0,d0
@@ -609,19 +783,27 @@ ck_card:
  cmp 0,d0
  beq 6f
 2:
+ mov ck_buf,a0                    /* #125: taken only when it matches a film the camera has now (after el_card) */
+ call ck_mk,[d2,d3,a2,a3],24
+ mov (ck_nm),d0
+ cmp 0,d0
+ bne 5f
+ mov 4,d0
+ movbu d0,(ck_st)
+ bra 6f                           /* the copy in M and its ck_bi stay */
+5:
  mov 1,d0
  movbu d0,(ck_st)
  movbu d0,(ck_have)
  call ck_wr,[d2,d3,a2,a3],20
- mov ck_buf,a0
- bra 7f
+ bra 8f                           /* ck_bi already from the new file */
 6:
  movbu (ck_have),d0               /* the copy in M again: el_card may have brought new films */
  cmp 0,d0
  beq 9f
  mov CK_C,a0
-7:
  call ck_mk,[d2,d3,a2,a3],24
+8:
  call ck_fixall,[d2,d3,a2,a3],20
 9:
  ret [d2,d3,a2,a3],24
@@ -665,22 +847,30 @@ ck_nm:                            /* films the file matches */
  .long 0
 ck_nw:                            /* writes to M this power-on */
  .long 0
-ck_bi:                            /* each film's built-in: 18 curve values (as a slot), 6 mix */
- .space 20 * CK_BSZ
-ck_zero:
- .space CK_BSZ
-ck_buf:                           /* the card's file (one byte more is asked for, to see a longer file) */
- .space CK_LEN + 4
 ck_have:                          /* 1: a valid file in M (or taken this power-on) */
  .byte 0
 ck_cd:                            /* 1: the card pass is due */
  .byte 0
 ck_pend:                          /* 1: a write to M waits for the camera's own save */
  .byte 0
-ck_st:                            /* this power-on's card: 0 none, 1 taken, 2 the same, 3 not valid */
+ck_st:                            /* this power-on's card: 0 none, 1 taken, 2 the same, 3 not valid, 4 matches no film */
  .byte 0
 ck_map:                           /* curve value n (5 channel + point) -> its byte in a slot */
  .byte 0, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17
 ck_path:
  .asciz "C:\\OM3MOD\\CURVES.BIN"
  .balign 4
+
+/* card grain: the buffers moved to section 4's gap (GX5, data only, as gridlines.s's pictures) to make room in .ext11
+ * for the code; the image holds their zeros, as .ext11 did */
+.section .ext16,"ax"
+ .balign 4
+ck_bi:                            /* each film's built-in: 18 curve values (as a slot), 6 mix, card grain: G */
+ .space 20 * CK_BSZ
+ck_zero:
+ .space CK_BSZ
+ .balign 4
+ck_buf:                           /* the card's file (one byte more is asked for, to see a longer file) */
+ .space CK_LEN + 4
+ .balign 4
+.section .ext11,"ax"

@@ -52,7 +52,8 @@ Generators: `card/mkprofiles.py` (JSON → file) and LookLab (`webapp/src/om3.ts
 
 From v0.29 the camera keeps the files below in a block in its own settings memory (store M, image offset 0x3A000 in
 the part OM's firmware 1.1 leaves unused) and no longer writes them to the card. A card's `LOOKS.BIN` is read at the
-first half-press and taken only when the camera never had that set of films; `EDITS.BIN` and `BUNDLES.BIN` on a card
+first half-press and taken when its films differ from the camera's (up to v0.41-beta6: only when the camera never had
+that set of films); `EDITS.BIN` and `BUNDLES.BIN` on a card
 are read only when the camera's block is empty or invalid (the first start). Block (3,912 bytes):
 
 | Offset | Size | Field |
@@ -85,6 +86,12 @@ bytes: COLOR 1–4's slots now (4), EDITS record r's (24), then the same 28 for 
 = no mix; the matrix they make: `research/colourmix/model.py`), byte 6 the slot's flags (v0.30, with `CURVES.BIN`:
 bit 0 its curves follow its film's built-in, bit 1 its mix does, bit 7 the flags are set; 0 from older firmware, whose
 all-zero parts then follow), byte 7 zero. Not in LOOKS.BIN, EDITS.BIN or the photo code yet.
+
+## The COLOR names record
+
+The names typed for COLOR 1–4 are a record of their own in the same store, at image offset 0x3CE00 (80 bytes): `OM3N` |
+u16 version 1 | u16 length 80 | CRC-32 of bytes 12.. | u32 0 | at 16: 4 × 16 bytes, each a name of up to 12 ASCII
+characters, zero-padded (all zero = none). A record that fails the checks is ignored.
 
 ## The `OM3W` record (v0.40.3-beta2 / beta3 only, no longer used)
 
@@ -139,6 +146,78 @@ camera; the whole-profile reset makes it follow again. Firmware v0.30 .. v0.41-b
 the version 1), so LookLab writes v2 only when its export is set to v0.41-b6 or later; `card/mkcurves.py` writes v2
 when a film has a `"grain"`.
 
+**CURVES.BIN v2 byte +19, Color Channels (firmware v0.41, where the row is called Channel Swap):**
+
+| Bits | Holds |
+|---|---|
+| 0–3 | 0 Off, 1 R-G, 2 G-B, 3 R-B, 4 GBR, 5 BRG, 6 B&W, 7 to 14 B&W with a Color Filter: Yellow, Orange, Red, Green, Yellow-Green, Magenta, Blue, Cyan |
+| 4–5 | B&W only: the filter's level, 0 (Off) to 3, XOR 2. The camera's own level +2 is 0 here |
+| 6–7 | 0 |
+
+- **Swaps:** output channel i takes the camera's channel p[i] before the color mix. R-G p = 1,0,2, G-B 0,2,1, R-B 2,1,0,
+  GBR 1,2,0, BRG 2,0,1.
+- **Black and white:** every output channel is w x Mix, so the photo is gray, the mix acts as a color filter and
+  Halation glows gray. w is the brightness (54, 183, 19 out of 256) of the camera's own matrix for the filter at its level.
+  `webapp/src/data/bwfilters.json` lists the results.
+- **With the film:** the value goes with the film's mix part. Picking the film sets the rows. A choice, filter, or level
+  set on the camera makes the mix the user's own until the film is picked again or the Mix row is reset.
+- **In the camera:** the curves record's flags byte, bits 3..5, holds the choice (6 = black and white). The slot's red
+  value 1 holds the filter and level. The saved record packs values into 4 bits, so it keeps the level in green's value 1.
+- **Older firmware:** a value out of range, or one set in a v1 file, makes the camera ignore the whole file. v0.42-beta
+  takes 0 to 10, v0.41 takes 0 to 5, and v0.41-beta9 and older take 0. For 11 and up LookLab writes the closest value
+  that v0.42-beta takes, when the export is set to v0.42-beta or older. So v0.41 ignores a file with any B&W value.
+
+## FILMISO.BIN v1 (176 bytes, Film ISO, from v0.41-beta8)
+
+Each film's own ISO, for Film ISO (code `OM3MOD/CODE.BIN`, `ISOLOCK.BIN` up to v0.41-beta9; `firmware/src/isoblock.s`). Written by LookLab with
+`LOOKS.BIN`; `card/mkfilmiso.py` makes the same bytes from a `LOOKS.BIN` and the films' ISOs.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `OMPI` |
+| 4 | 2 | version 1 |
+| 6 | 2 | total length 176 |
+| 8 | 4 | CRC-32 of bytes 12..175 |
+| 12 | 2 | entry count 20 |
+| 14 | 2 | zero |
+| 16 | 20 × 8 | entries: COLOR k (0..3) look v (1..5) at index 5k + v − 1, as `LOOKS.BIN` |
+
+Entry (8 bytes): +0 u32 the CRC-32 of the 64-byte `LOOKS.BIN` record (index j) it was made for; +4 u16 the ISO as the
+camera keeps it (settings 6 / 1701, Sv × 256), 0 = none; +6 u16 zero. The values the camera takes are its own stills
+list: L80 1194, L100 1280, then ISO 200 1536, 250 1621, 320 1706, 400 1792, 500 1877, 640 1962, 800 2048, 1000 2133,
+1250 2218, 1600 2304, 2000 2389, 2500 2474, 3200 2560, 4000 2645, 5000 2730, 6400 2816, 8000 2901, 10000 2986,
+12800 3072, 16000 3157, 20000 3242, 25600 3328, 32000 3413, 40000 3498, 51200 3584, 64000 3669, 80000 3754,
+102400 3840.
+
+The camera reads `C:\OM3MOD\FILMISO.BIN` at the first half-press with a card (never at start-up), and again when a
+card comes back after none. A file with a wrong size, magic, version, length, count, CRC, a non-zero pad or any value
+not in the list is ignored whole. Film j has its ISO only while its `LOOKS.BIN` record's CRC-32 equals the entry's
+check, so an ISO never moves to another film. The ISO from before the hold is kept in the camera's memory (store M,
+image offset 0x3CC00: `OMPL`, u16 setting 6 + 1 (0 none), u16 setting 1701, u32 the word at +4 xor 0xa5a55a5a, u32 0)
+and given back when the film has none, the file is gone or no card is in.
+
+`CODE.BIN` (`ISOLOCK.BIN` up to v0.41-beta9) is code, not data: built with the firmware (`firmware/build.py`), ending in a tag
+that ties it to that exact firmware build; the camera does not run one built for another.
+
+## FILMS.BIN v1 (the films' card files in one, from v0.41)
+
+`OM3MOD/FILMS.BIN` holds other card files as parts, so the card needs one file for the films. Written by LookLab
+(firmware choice "v0.41 or later") and by `card/mkfilms.py`; read by `firmware/src/filmsfile.s`.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `OMFS` |
+| 4 | 2 | version 1 |
+| 6 | 2 | n, the number of parts (1..16) |
+| 8 | 20 × n | entries: name (12 bytes, ASCII, NUL-padded, e.g. `LOOKS.BIN`), u32 offset from the file's start, u32 size |
+| 8 + 20n | | the parts, each from a 4-byte boundary |
+
+The camera's reads of `C:\OM3MOD\<name>` (mode `r`) for a name FILMS.BIN holds get that part, as if it were the file:
+the same checks, sizes and seeks. A name it does not hold, no FILMS.BIN, or a FILMS.BIN with the wrong magic, version or
+count reads the separate file as before; a part's entry with an offset inside the table is ignored. So a part wins over
+the separate file of the same name. LookLab writes `LOOKS.BIN`, `NAMES.BIN`, `CURVES.BIN` and `FILMISO.BIN` in it;
+writes, `EDITS.BIN`, `BUNDLES.BIN` and the debug log stay separate.
+
 ## EDITS.BIN (1648 bytes, v0.24)
 
 Written by the camera only, before v0.29 (at the half-press save, when something changed). It holds the changes you make to each film and
@@ -156,6 +235,94 @@ Records 0..19 = film j (the `LOOKS.BIN` record of the same number; its check is 
 record when the changes were saved, so a film rebuilt in LookLab starts again as built). Records 20..23 =
 COLOR 1–4's own settings (check 0). A file that fails the size, magic or CRC check is ignored. Deleting it puts every
 film back as built.
+
+## XMP fields (v2)
+
+Version 2 of the look in the photo (2026-12-15, iancw's branch `feature/look-in-photo-xmp-fields-v2`; emulator only
+until the owner's camera test). It keeps every v1 field with its name, place and meaning, says which camera the steps
+are from, and adds what the om3.2 photo code carries (`docs/PHOTO_CODE.md`) and v1 lacked. `docs/xmp-fields.json` is
+still the single source of truth (names, order, record offsets, per-body ranges, `since`, each field's `description`
+with `{range}` where its OM-3 range goes). `docs/xmp-namespace-1.rdf` and `docs/caduceus-xmp.config` are made from it by
+`tools/xmp_docs.py` (edit the JSON, then run it; LookLab's tests fail when they are stale). `docs/xmp-golden.json` has
+exact texts (a curves / mix / swap case, a black and white case and the longest text the firmware can write).
+
+What changes from v1:
+- `Version` is `2`, followed by **`Body="OM-3"`**: the values are **camera steps as the camera shows them**, on that
+  body's ranges, not rescaled. Ranges differ between Caduceus bodies (E-P7 and E-M5 II hue / light −7..7, OM-3 −5..5),
+  so `xmp-fields.json` gives each field `ranges` per body: `om3` always, `ep7` where the E-P7 project's public source
+  gives it (its `webapp/src/cameras.ts`, `pack.ts`). A reader for another body clamps (or scales) with them, as the
+  E-P7 project's shared look format does (one field at the widest range, each body clamps). LookLab clamps a photo
+  whose `Body` is not `OM-3` to the OM-3 ranges and refuses an OM-3 photo with a value out of range.
+- New fields, after `FilmWbKelvin`, named after the look format's fields (`shared` in `xmp-fields.json`):
+
+| Field | Record | Value (OM-3) |
+|---|---|---|
+| `Body` | | `OM-3` |
+| `RgbR`, `RgbG`, `RgbB` | +64, +69, +74 | the RGB curves: 5 comma-separated numbers each (the points at 0 / 25 / 50 / 75 / 100 %), −7..7 |
+| `Mix` | +79..+84 | the colour mix: 6 comma-separated numbers, hue R, strength R, hue G, strength G, hue B, strength B, −7..7 |
+| `GrainStrength` | +85 | Film Grain strength 1..5, `0` off |
+| `GrainSize` | +86 | Grain Size 1 Fine, 2 Medium, 3 Coarse (2 when there is no grain) |
+| `ChannelSwap` | +87 | the Color Channels value, as `CURVES.BIN` v2 byte +19 above |
+
+Sources at the shot: the same COLOR k and record as v1, and COLOR k's curves slot as it is now (`live[k]`, the slot
+the om3.2 photo code reads at the half-press, `ex_cd1`): its 18 curve values (a curve's points are its values 0, 2,
+3, 4, 5; value 1 is spare, or a black and white filter), its 6 mix values, its grain byte and its Channel Swap flags.
+`GrainStrength` is 0 when the record's grain level (`Grain`, +51) is 0, else the grain byte's own strength when given,
+else the level's (Low 2, Medium 3, High 5), as the photo code's reader does. `Grain` (the level 0..3) stays as in v1.
+The record the firmware formats is 88 bytes: the 64 of LOOKS.BIN, then +64..+87 as in the table (`editor.s xm_ext`).
+
+Room: the longest text v2 can write is 871 characters (`xmp-golden.json`, the case marked `worst`: a 15-character
+name, every value at its longest, Custom WB 14000 K); the firmware's own bound (`XB_XMP_MAX`, from the ranges) is 958,
+and it writes nothing unless the packet's free gap is at least that + 48. The camera's packet has 2006 bytes free
+after the Rating, so about 1100 bytes of padding stay.
+
+v1 photos: `Version="1"`, no `Body`, none of the v2 fields. They are OM-3 photos: the OM-3 ranges hold for them,
+Blacks / Whites −7..7 and Border −5..5 as the v1 firmware wrote them. LookLab reads both versions.
+
+### The crop (`cad:Crop`)
+
+With Image Aspect set to one of Caduceus's crops, the JPEG's XMP also says which one: `cad:Crop="5:4"`, `"XPan"` or
+`"21:9"` (crop built-in 6, #204; the camera's own data names XPan 7:6 and 21:9 6:5, as the OM-3 knows no such ratios).
+It is written whether or not the photo has a look: after the look fields, or, with none, after the namespace
+(` xmlns:cad="…" cad:Crop="XPan"`, with no `Version`). It is not part of the look's field set (`xmp-fields.json`) and
+has no version of its own: a reader of the look leaves it aside, and a photo whose only `cad:` field is `Crop` has no
+look (LookLab says so). Written by the firmware itself (`crop.s cr_xmp`, from `s_xmp` after the code block), not the
+code block; nothing is written for a stock ratio or when the packet's padding is too short.
+
+## XMP fields (v1)
+
+(The first version, 2026-12-14 to v2. v2 above keeps all of it; the table below is still each field's meaning.)
+
+The look a photo was shot with, written into the photo's XMP packet as `cad:` attributes. The single source of truth is
+`docs/xmp-fields.json` (names, order, record offsets, ranges); `docs/xmp-golden.json` holds exact expected text.
+The firmware table, the Control Panel (`webapp/src/xmp.ts`) and the exiftool config are all checked against them.
+
+Placement: the camera's packet is 2301 bytes (`xmp:Rating` only, then blank padding). The text goes **after the
+`xmp:Rating` digit's closing quote and before `/>`**; the packet length and the closing `<?xpacket end="w"?>` do not
+change. Text = ` xmlns:cad="https://caduceus.om-recipes.com/ns/1/"` then ` cad:Name="value"` for each field in
+order (one space before each).
+
+| Field | Record | Value |
+|---|---|---|
+| `Version` | | `1` |
+| `Look` | name | look or film name from `LOOKS.BIN` (up to 15 characters; `& < > " '` and anything outside 0x20..0x7e become `_`); omitted when no film is selected |
+| `Film` | | 5 × (COLOR − 1) + look (1..20), `0` when the COLOR used its own settings |
+| `Hue`, `Light`, `Saturation` | +0, +12, +24 | 12 comma-separated numbers (−5..5), no spaces |
+| `WbOn`, `WbAB`, `WbGM` | +36..38 | 0/1, −7..7, −7..7 |
+| `Blacks`, `Whites` | +39, +40 | −7..7 |
+| `Contrast`, `Shading` | +41, +43 | −2..2, −5..5 |
+| `Shadows`, `Midtones`, `Highlights` | +44..46 | −7..7 |
+| `GlowClarity` | +47 | −5..−1 Glow, 1..5 Clarity, 0 off |
+| `Border`, `NR`, `VigFix`, `Grain`, `Sharp` | +48..52 | as the record: Border −5..5 (minus black, plus white, 0 none), NR 0..4 (0 Camera, 1 Std, 2 Low, 3 Off, 4 High), VigFix 0..1, Grain 0..3, Sharp −5..2 |
+| `ShadowColor`, `ShadowStrength`, `HighlightColor`, `HighlightStrength` | +53..56 | colour 0..11 (as the record); strength in **half steps, 0..10** (the camera's v0.28 split toning steps are halves; the record's code v ≥ 0 is 2v half steps, v < 0 is −2v − 1) |
+| `Halation` | +57 | 1..5, `0` off (the record checks −5..5) |
+| `ToneBalance` | +58 | −5..5 (minus: the shadow colour reaches further, plus: the highlight colour) |
+| `FilmWbMode` | +61 / +62 | the film's white balance mode, its index in the camera's 13 modes: 0 Auto / none, 1 Sunny, 2 Shade, 3 Cloudy, 4 Incandescent, 5 Fluorescent, 6 Underwater, 7 Flash, 8..11 One-touch 1..4, 12 Custom WB (the record holds it as a pair, v = lo + 11 hi) |
+| `FilmWbKelvin` | +59 / +60 | the Custom WB colour temperature in Kelvin, 2000..14000 in steps of 100 (K = 8000 + 100 v); **only present when `FilmWbMode` is 12** |
+
+Colour order of the three lists (the record's, clockwise from Yellow): Yellow, Orange, Orange-red, Red, Magenta, Violet,
+Blue, Blue-cyan, Cyan, Green-cyan, Green, Yellow-green. Record `+42` (legacy Sharpness) is not written. The values are
+the settings as applied at the shot (a film edited on the camera shows the edited values). The film WB is the camera's own white balance at the half-press before the shot, as in the photo code (`om3.1.`) in the UserComment.
 
 ## BUNDLES.BIN (544 bytes)
 

@@ -10,8 +10,9 @@ stock firmware (--stock, else $OM3_STOCK, else $OM3_WORK/stock). --repeat N runs
 --without BUILD_DIR (needs --only) runs those tests on a build without the fix and exits 1 if any passes.
 Exit 0 when every test passes, 1 otherwise.
 """
-import argparse, concurrent.futures, datetime, functools, importlib.util, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, zlib
+import argparse, base64, datetime, functools, importlib.util, json, math, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, zlib
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'firmware'))
@@ -19,7 +20,11 @@ import static_check  # noqa: E402
 from provenance import source_digest  # noqa: E402
 sys.path.insert(0, str(REPO / 'card'))
 import mkcurves  # noqa: E402
+import mkfilmiso  # noqa: E402
+import mkfilms  # noqa: E402   FILMS.BIN, the films' card files in one
 import build as fwbuild  # noqa: E402
+import log_format  # noqa: E402
+import warm_pool  # noqa: E402
 _spec = importlib.util.spec_from_file_location('curves_model', REPO / 'research/rgbcurves/model.py')
 curves_model = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(curves_model)
@@ -29,23 +34,18 @@ DEBUG_TXT = REPO / 'debug-log/DEBUG.TXT'
 MODEL = 'E147'
 AUDIT = 'patch-audit'
 STACKING = 'focus-stacking-allows-unlisted-lenses-keeps-exclusions'
-# h7 (faster halation, 2026-11-16): the halation pass called directly on test frames must give every byte of
-# research/halation/model.py (research/halation/emu_check.py). Small frames, about 10 s.
-HALATION = 'halation-matches-the-model'
-HALATION_CASES = ['fade3', 'odd2', 'small5', 'min5', 'w68', 'odd131', 'clamp5', 'random3', 'day5', 'dark5']
-HALATION_CHECK = REPO / 'research/halation/emu_check.py'
-# borders (2026-11-16): the border pass (editor.s bd_run) called directly on test frames must give every byte of
+HALATIONTWO = 'halation-gray-stays-with-its-photo'
+HALATIONWAIT = 'halation-second-photo-keeps-its-radius'
+HALATIONNOGLOW = 'halation-wait-ends-without-a-glow'
+HALATIONRADIUS = 'halation-radius-matches-the-model'
+HALATIONBORDER = 'halation-leaves-out-the-glow-under-the-border'
+HALATIONFLAG = 'halation-work-area-flag-has-its-own-cache-line'
+HALATIONRADIUS_CHECK = REPO / 'research/halation/emu_hr_check.py'
+HALATIONTWO_CHECK = REPO / 'research/halation/emu_two_check.py'
+# borders (2026-11-16): the border pass (borders.s bd_run) called directly on test frames must give every byte of
 # research/border/model.py (research/border/emu_check.py). Small frames, a few seconds.
 BORDER = 'border-matches-the-model'
 BORDER_CHECK = REPO / 'research/border/emu_check.py'
-# gentler Shading s1 (#22, 2026-11-18): the vignette pass (shading.s vg_run) called directly on test frames must give
-# every byte of firmware/shading.py's model (research/shading/emu_check.py: darker and lighter, every level, the crops).
-SHADING = 'shading-matches-the-model'
-SHADING_CHECK = REPO / 'research/shading/emu_check.py'
-# ... and the code block's xb_sh (from xb_cap at a still): with COLOR 1's Shading at -3 (the camera's own row, set in
-# Picture Mode) it reads -3 through the getter key 0xf7c9, clears the capture's copy (+37722) and notes the level for
-# xb_gs; with Shading 0 it leaves everything as it is. On a fake capture (om-emu takes no photos).
-SHTAKE = 'shading-taken-over-at-a-still'
 ENGINE = 'look-tables-match-the-model'
 DIAL = 'rgb-page-counts-every-click'
 # #68: our looks are for photos only. A video pass after a photo pass, the same look (split toning and curves), must
@@ -58,6 +58,9 @@ PHOTO_MODE = 0x01                                # P's mode code, so the photo p
 # Y mean (48 x 4) comes off on the texture's own input (+136, its Y clamp minimum +160 opened to -512), not as an
 # output offset (+180): g1 / g2 put it there, after the clamp, and capped the highlights (camera, 2026-11-16).
 GRAINMIX = 'grain-mix-keeps-the-highlights'
+MIXWHEEL = 'mix-page-wheel-painted-as-designed'
+PHOTOCODE = 'photo-code-om32-carries-every-picture-mode-row'
+PHOTOSWAP = 'photo-code-om32-carries-channel-swap'
 # crop round 5: cr_trim (the live histogram's main area at Set_Histogram_CalcMode's entry, crop.s cr_dhm) called
 # directly with a crop set: the area is trimmed to the crop's shape, centred. om-emu does not run the live view.
 CROPHIST = 'crop-histogram-area-trimmed'
@@ -99,23 +102,33 @@ GRAIN_GAINS = {1: (400, 175), 3: (1024, 448), 5: (1536, 672)}   # strength -> te
 # called directly with the camera's ready word (SEC_READY) at 0x1f (sections 1..5) must reach the stock code; at 0x3f
 # (section 6 too) our code. om-emu runs neither live view's set-up nor the load order, so the test calls the sites.
 GATES = 'live-view-gates-wait-for-section-6'
+CLARITY = 'clarity-and-glow-show-in-live-view'
+COST = 'live-view-cost-within-budget'
+PHOTOCOST = 'photo-cost-within-budget'
 SEC_READY = 0xa32de58c
 SEC_NOT6, SEC_WITH6, SEC_OMEMU = 0x1f, 0x3f, 0x7f     # SEC_OMEMU: the word as om-emu leaves it (S-BOOTSTAGE)
 MX_SITE, MX_ROW = 0x6051485a, 0x605144ef               # hook_mx; the camera's row scaling it calls
+GS_SITE, GS_COPY = 0x60516c89, 0x605169a4                # hook_gs; the camera's curve copier it stands before
 TONE_SITE = 0x605197d7                                 # hook_tone; the stock goes on at TONE_NEXT
 LV_SITE, LV_SKIP, LV_X = 0x6046b8bb, 0x6046b94f, 0x6046b8ee   # hook_lv (a COLOR request); the stock: no flags
 # grain colour g6 (g4's round clumps with full-height colour grain and weaker red-green, 2026-11-19; g4 and g3 before):
 # tg_fill called directly (FLUSH stubbed) must give every byte of research/grain/tile_model.py: g6_tile (band + blocks)
 # when the whole tile is in one 128 MB window segment (Fine, Medium, Coarse), g6_full (all 768 rows the band's way)
 # when it is across an edge.
+# The tile's lower half is the image processor's copy (0x604b0d0b, tg_dup), which om-emu does not have: ENGINE_COPIES does
+# the copy in its place and returns 0, ENGINE_FAILS returns 1 (the CPU must then make the lower half).
+ENGINE_COPY = 0x604b0d0b
+ENGINE_COPIES, ENGINE_FAILS = '5d44f8c4027551645028ffc9fa00dfa040', '8001dfa040'
 GRAINTILE = 'grain-tile-matches-the-model'
-GRAINTILE_CASES = [('fine-fast', 1, 0xb0100000), ('medium-fast', 2, 0xb0100000), ('coarse-fast', 3, 0xb0100000),
-                   ('medium-across-an-edge', 2, 0xaff00000)]
+GRAINTILE_CASES = [('fine-fast', 1, 0xb0100000, ENGINE_COPIES), ('medium-fast', 2, 0xb0100000, ENGINE_COPIES),
+                   ('coarse-fast', 3, 0xb0100000, ENGINE_COPIES), ('fine-no-engine', 1, 0xb0100000, ENGINE_FAILS),
+                   ('medium-across-an-edge', 2, 0xaff00000, ENGINE_COPIES)]
 REAR_DIAL = 0x9032                               # the rear dial's event (cv_ev); a1 its signed clicks
 # (name, a1): first no clicks (the value as it is), then a fast turn of 3, then one past the range.
 DIAL_CASES = [('as-is', 0), ('up-3', -3), ('down-20', 20)]
 CV_ESZ = 26                                      # a cv_ram slot (rgbcurves.inc CV_ESZ)
-RGB_STAGE, TONE_NEXT = 0x60516ad9, 0x60518fa4   # the camera's RGB gamma stage; where our tone hook returns to
+DEV_FN, RGB_STAGE_RET = 0x605196b4, 0x60519702   # the camera's development function; its RGB gamma stage's return
+TONE_NEXT = 0x60518fa4                           # where our tone hook returns to
 TABLE_ENTRIES, TABLE_BYTES = 320, 640            # one channel's table at O+1252: 256 + 64 u16
 CV_LIVE, CV_SLOTS = 16, 4 * CV_ESZ               # cv_ram's live[0..3] (rgbcurves.inc CV_LV, CV_ESZ)
 CRC_BYTES = 3336                                 # the curves record's CRC span (CV_MLEN - 12)
@@ -129,63 +142,49 @@ ENGINE_CASES = {
 STATIC_PREFIX = 'static:'
 STATIC = [STATIC_PREFIX + n for n in static_check.CHECKS]
 BOOT_TIMEOUT_S = 300
+GRAINTILE_TIMEOUT_S = 600   # the grain tile's four fills: about 255 s alone on om-emu 88e6502, past 300 under a full run
 AUDIT_TOKENS = 'wait:100'
 LOG_PATH = 'OM3MOD/CADLOG.TXT'
+PREV_LOG_PATH = 'OM3MOD/CADPREV.TXT'           # #202: the last power-on's log
+PHOTO_PATH = 'DCIM/100OMSYS/P1010001.JPG'     # a blank card's first photo
+EXIF_DESCRIPTION, EXIF_IFD, EXIF_USER_COMMENT, EXIF_WIDTH, EXIF_HEIGHT = 0x010e, 0x8769, 0x9286, 0xa002, 0xa003
+EXIF_CHARSET_BYTES = 8                         # UserComment's character set, before its text
+LOG_BYTES = 9216                               # both files, always (debuglog.s lg_bend - lg_buf)
 # A branch that changes these needs a suite pass on its HEAD before a pull request (tools/test/pr_gate.py).
 TESTED_PATHS = ('firmware/', 'card/', 'tools/emulator/', 'tools/test/')
 PASS_FILE = 'emu-test-pass.json'
 EMU_PIN = REPO / 'tools/emulator/om-emu.pin'   # the om-emu commit the tests expect (research/TESTING.md)
 EMU_PIN_LINE = re.compile(r'([0-9a-f]{40}) (\d{4}-\d{2}-\d{2})')
 EMU_MAX_AGE_DAYS = 7                           # as tools/emulator/om_emu.sh
-# Each session peaks at about 1.3 GB, up to 2.3 GB for long tests. Runs killed with exit 137 had screenshots in
-# them (research/TESTING.md). The default --jobs scales with the machine: one core and JOB_GB each, with
-# RESERVE_GB and SPARE_CORES left for everything else. FALLBACK_JOBS when memory cannot be read.
-JOB_GB = 2.5
-RESERVE_GB = 6
+# Each job gets JOB_RAM of the machine's memory: a camera takes 1.0 to 1.5 GB with NODE_HEAP. SPARE_RAM stays free, and a
+# quarter of the cores (SPARE_CORE_SHARE, rounded up), at least SPARE_CORES.
+JOB_RAM = 3 << 29
+SPARE_RAM = 4 << 30
 SPARE_CORES = 2
+SPARE_CORE_SHARE = 4
 FALLBACK_JOBS = 4
-GB = 1 << 30
-
-
-def available_bytes():
-    """Memory free for new work now (Linux MemAvailable, macOS free + inactive + purgeable pages), or None."""
-    try:
-        with open('/proc/meminfo') as f:
-            for line in f:
-                if line.startswith('MemAvailable:'):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    try:
-        out = subprocess.run(['vm_stat'], capture_output=True, text=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    page = int(re.search(r'page size of (\d+) bytes', out).group(1))
-    pages = {k: int(v) for k, v in re.findall(r'Pages (free|inactive|speculative|purgeable):\s+(\d+)', out)}
-    return sum(pages.values()) * page if pages else None
-
-
-def jobs_for(cores, total, available):
-    """Sessions side by side for this many cores and bytes of memory (total, free now)."""
-    by_mem = min(total - RESERVE_GB * GB, available) / (JOB_GB * GB)
-    return max(1, min(cores - SPARE_CORES, int(by_mem)))
 
 
 def default_jobs():
     try:
-        total = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
-    except (ValueError, OSError):
+        ram = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+    except (AttributeError, ValueError, OSError):
         return FALLBACK_JOBS
-    available = available_bytes()
-    if available is None:
-        return FALLBACK_JOBS
-    return jobs_for(os.cpu_count() or 1, total, available)
+    cores = (os.process_cpu_count() if hasattr(os, 'process_cpu_count') else os.cpu_count()) or FALLBACK_JOBS + SPARE_CORES
+    spare = max(SPARE_CORES, -(-cores // SPARE_CORE_SHARE))
+    return max(1, min(cores - spare, (ram - SPARE_RAM) // JOB_RAM))
+
+
+DEFAULT_JOBS = default_jobs()
 # Switch positions the driver sets before each boot (session_ed1.mjs PSET0, MODE0).
 PHOTO_SWITCH_PHOTO = 2
 MODE_DIAL_P = 2
 MODE_DIAL_C1 = 7
 MODE_DIAL_M = 9
 MODE_DIAL_B = 8
+MODE_DIAL_C5 = 3
+MODE_DIAL_C4 = 4
+MODE_DIAL_A = 1
 UI_MODE_DIAL = 0xa32d9d0c    # the mode dial's position (cm_gnow)
 # The movie position, set explicitly: om-emu 0819080 (2026-11-14) reads an unset switch as photo, so a test that left it
 # unset ran in photo (v0.30 test 8, emulator).
@@ -194,7 +193,23 @@ PHOTO_SWITCH_VIDEO = 1
 # From COLOR 1 on the shooting screen, picks FILM 2: the list runs COLOR 1-4, then the films.
 # Keep in sync with FILM_2_LINE.
 PICK_FILM_2 = 'ok wait ok wait right wait right wait right wait right wait right wait ok wait menu wait wait'
-FILM_2_LINE = r'^Picture mode: COLOR \d+, FILM 2\b'   # debug log dl9 (v0.30 test 10): NOW's picture mode line
+FN_DRIVE_NEXT = 'ok wait down wait down wait main+1 wait'   # #31: the quick panel's Drive one step on (s1 closes it)
+FN_SUBJECT_NEXT = 'ok wait down wait right wait main+1 wait'   # #31: the quick panel's Subject Detection one step on
+FN_ONE_DRIVE = (f'poke:a32de58c=ff030000 s1 wait wait lever:1 wait {FN_DRIVE_NEXT} s1 wait wait lever:0 wait s1 '  # #31:
+                'wait wait lever:1 wait s1 wait wait poweroff')   # a Drive on position 1, to 2 and back to 1
+FN_P_SET = (f'poke:a32de58c=ff030000 s1 wait wait lever:1 wait {FN_DRIVE_NEXT} s1 wait wait lever:0 wait s1 wait wait '
+            'lever:1 wait s1 wait wait')   # #144: P with a Drive on position 1, the lever back on position 1
+FN_DRIVE_AGAIN = 'ok wait main+1 wait'   # #144: Drive one step on again (the panel opens on the Drive cell it was left on)
+FN_TO_C1 = 'mode:7 wait wait wait s1 wait wait'   # #144: a turn to C1 (MODE_DIAL_C1), a half-press
+# The Fn lever's events in the debug log, a line each, oldest first, after the lever's other lines at the top of [DIAG]
+LEVER_EVENT = lambda rest, event=r'\d+': rf'^fn-lever-event: event={event} {rest}$'
+LEVER_EVENTS = lambda *rests, event=r'\d+': r'\n(?:.*\n)*?'.join(LEVER_EVENT(rest, event) for rest in rests)   # in this order
+LEVER_KEPT = lambda pos: rf'(?:\nfn-lever-event: event=\d+ \w+_kept_left=\d+ pos={pos}$)*'
+LEVER_FIRST = r'^fn-lever-mode: name=P .*\n'
+LEVER_LAST = r'\ngrain-tiles: '   # the topic after the lever's
+FN_C1_HOLD = ('menu wait ok wait ok wait down wait down wait ok wait left wait ok wait menu wait menu wait menu wait '
+              'wait')   # #144: C1's Save Settings to Hold, the menu opening on Custom Mode (as BOOT1_C5_HOLD for C5)
+FILM_2_LINE = r'^picture: name="COLOR \d+, FILM 2\b'   # debug log dl9 (v0.30 test 10): NOW's picture mode line
 
 # In P: picks a film, assigns it to C1 (menu), then picks another film in P.
 BOOT1_ASSIGN_C1 = ('s1 wait wait ok wait ok wait right wait right wait right wait right wait ok wait menu wait wait s1 wait wait menu wait right wait right wait right wait right wait right wait right wait right wait ok wait ok wait down wait ok wait ok wait menu wait menu wait menu wait wait ok wait ok wait right wait right wait right wait right wait right wait ok wait menu wait wait s1 wait wait poweroff')
@@ -202,10 +217,10 @@ C1_TURN_WHILE_OFF = 'wait wait wait s1 wait wait poweroff'
 C1_TURN_BEFORE_HALF_PRESS = 'wait wait wait mode:7 wait wait wait s1 wait wait poweroff'
 VIDEO_BOOT = 'wait wait wait s1 wait wait poweroff'
 # Picture mode 54 = COLOR 1 is C1's film (FILM 1), 55 = COLOR 2 is the film picked last in P (FILM 6).
-C1_FILM_LINE = r'^Picture mode: COLOR 1, FILM 1\b.*\(setting 111 = 54\)'
-P_FILM_LINE = r'^Picture mode: COLOR 2, FILM 6\b.*\(setting 111 = 55\)'
-C1_RECORD_LINE = r'^CUSTOM MODES \(records valid at the first look: custom modes yes'
-GROUP_C1_LINE = r'^Now: group C1 \(last look: mode code 53\)'
+C1_FILM_LINE = r'^picture: name="COLOR 1, FILM 1\b.*" setting=54 '
+P_FILM_LINE = r'^picture: name="COLOR 2, FILM 6\b.*" setting=55 '
+C1_RECORD_LINE = r'^records: custom_valid=yes '
+GROUP_C1_LINE = r'^group-now: name=C1 mode_code=53 '
 # A live dial turn from M to C1, as the camera makes it (#54): first the dial moves while the camera's mode code is not
 # yet a mode (the pokes: code 0, dial on C1, rc_go due at the next GUI event), then the real turn. Tokens name build
 # symbols in braces (run_test fills in their addresses). A switch run before the real code writes a record with the
@@ -228,32 +243,55 @@ LIVE_TURN_M_TO_C1_AND_BACK = f'{LIVE_TURN_START} {live_turn(MODE_DIAL_C1)} {live
 # clear once the mode is real (#54). om-emu's camera draws no label at a turn, so the byte stands for the picture.
 LIVE_TURN_HOLDS_THE_LABEL = (f'{LIVE_TURN_START} {live_turn(MODE_DIAL_C1, True)} {live_turn(MODE_DIAL_M, True)} '
                              'poweroff')
+# #116: in P, FILM 5 picked and assigned to C5, FILM 4 picked and assigned to C4 (Assign > Set), then FILM 6 picked in
+# P. The menu opens on Custom Mode after the first Assign, its list on C1.
+_R = lambda n: 'right wait ' * n
+_D = lambda n: 'down wait ' * n
+_PICK = lambda keys: f'ok wait ok wait {keys}ok wait menu wait wait '
+_SET = 'down wait ok wait ok wait menu wait menu wait menu wait wait '
+BOOT1_ASSIGN_C5_C4 = (f's1 wait wait {_PICK(_R(8))}s1 wait wait menu wait {_R(7)}ok wait {_D(4)}ok wait {_SET}'
+                      f's1 wait wait {_PICK("left wait ")}s1 wait wait menu wait ok wait {_D(3)}ok wait {_SET}'
+                      f's1 wait wait {_PICK(_R(2))}s1 wait wait poweroff')
+# Live turns C5 -> C4 -> C5 (the reporter's steps) and C5 -> C4, each with a half-press. C5's mode code is 63 (C1..C4
+# 53..56): read as no mode, the turn back to C5 waited for a code that never came and C5 kept C4's film.
+C5_TO_C4_TO_C5 = ('wait wait wait s1 wait wait mode:4 wait wait wait s1 wait wait mode:3 wait wait wait s1 wait wait '
+                  'poweroff')
+C5_TO_C4 = 'wait wait wait s1 wait wait mode:4 wait wait wait s1 wait wait poweroff'
+# #116: C5 and C4 assigned FILM 1, C5's Save Settings set to Hold (the camera's setting 2176, not 1884); then on C5
+# FILM 5 picked, C4 (FILM 4 picked there) and back: C5 keeps FILM 5 (before: read as Reset, C5's Assign film FILM 1).
+BOOT1_C5_HOLD = (f's1 wait wait {_PICK(_R(4))}s1 wait wait menu wait {_R(7)}ok wait {_D(4)}ok wait {_SET}'
+                 f's1 wait wait menu wait ok wait {_D(3)}ok wait {_SET}'
+                 f's1 wait wait menu wait ok wait {_D(4)}ok wait down wait down wait ok wait left wait ok wait '
+                 'menu wait menu wait menu wait wait s1 wait wait poweroff')
+C5_HOLD_PICKS = (f'wait wait wait s1 wait wait {_PICK(_R(4))}s1 wait wait mode:4 wait wait wait s1 wait wait '
+                 f'{_PICK(_R(3))}s1 wait wait mode:3 wait wait wait s1 wait wait poweroff')
+C5_FILM_LINE = r'^picture: name="COLOR 1, FILM 5\b.*" setting=54 '
+C4_FILM_LINE = r'^picture: name="COLOR 1, FILM 4\b.*" setting=54 '
+GROUP_C5_LINE = r'^group-now: name=C5 mode_code=63 '
 # #86: a new film set (LOOKS.BIN the camera never had) replaces the films in every mode. Each COLOR on a film the set
 # changed is made from the new film (its rows and the camera's 18 settings), so no film shows a '*' (before: the new
 # film's name over the old film's rows and settings, with a '*'). A custom mode on Reset is made again at each entry.
 # The films that did not change keep their changes.
-NO_FILM_CHANGES = r'^Films with changes \(a \* in the camera\): none$'
-NEW_SET_LINE = lambda changed: (rf'^New film sets taken this power-on: 1, films changed in the last {changed} of 20, '
-                                r'COLORs made from the new films [1-9]')
-CUSTOM_MODE_MADE_AGAIN = r'^New film sets taken this power-on: 0, .*COLORs made from the new films 1, '
+NO_FILM_CHANGES = r'^films-changed: films="none"$'
+NEW_SET_LINE = lambda changed: rf'^new-films: sets=1 films_changed={changed} colors_made=[1-9]'
+CUSTOM_MODE_MADE_AGAIN = r'^new-films: sets=0 .* colors_made=1 '
 NEW_SET_IN_C1 = f'{LIVE_TURN_START} {live_turn(MODE_DIAL_C1)} poweroff'
-# Debug log dl9 (v0.30): a switch at the dial's code prints "(dial position N)", a first look adds its note.
-SWITCH_AT_DIAL_CODE = r'after event \d+: [^(]*\(dial position \d+\) -> (?!.*, first look after the films loaded)'
+# A switch at the dial's position prints dial=N (one at a mode code: code=N), a first look first_look=yes.
+SWITCH_AT_DIAL_CODE = r'^mode-change: .* dial=\d+ (?!.*first_look=yes)'
 # Without the fix the switch writes C1's films into M's set, and C1 then differs from its own values ("*").
-RESET_MODE_UNCHANGED_LINE = r"^Camera COLOR values that differed from a Reset custom mode's own: 0\b"
+RESET_MODE_UNCHANGED_LINE = r'^reset-mismatch: count=0$'
 # The photo boot before it leaves the video boot with nothing put back and the photo switch read as video.
 # rc_go does no film work in video (#53): no film switched, no record write. A build without the fix writes the record.
-VIDEO_BOOT_LINES = [r'^Films put back after a shooting-mode change: 0 \(camera settings written: 0\)',
-                    r'photo check: (switch position 1|mode code 10)\)$',    # the movie switch, or the video mode's code 10
-                    r'^This power-on: Assigns \d+, films switched 0,',
-                    r'^Custom-mode record \(OM3C\): writes 0,']   # PR #56's early load reads
+VIDEO_BOOT_LINES = [r'^films-put-back: count=0 settings_written=0 ',
+                    r'^group-now: .* (switch=1|photo_code=10)$',    # the movie switch, or the video mode's code 10
+                    r'^custom-modes: assigns=\d+ films_switched=0 ',
+                    r'^custom-record: writes=0 ']   # PR #56's early load reads
                     # the dial position (el_ok -> cm_gnow) in video too, so group and code show it; no work follows
 
 # Debug log (v0.30.3, #65's comment): the report is written at a half-press's release only, never at the half-press
 # itself (it held the shutter up). Three clicks = six shutter events; the first half-press loads the films (not logged),
 # so five are logged: three releases, three writes (before: five).
-DEBUG_LOG_RELEASES_ONLY = (r'^Written at shutter button event 5 \(a half-press and its release count one each\); '
-                           r'log writes this power-on: 3, written in the background$')
+DEBUG_LOG_RELEASES_ONLY = r'^log: .* events=5 writes=3 '
 # Noise Filter's row '*' (v0.30 test 13, owner 2026-11-16): a COLOR profile without a film, its Noise Filter on Camera
 # (slot +51 = 0), shows the camera's own Noise Filter, and its row has no '*', whatever that setting is. Before the fix
 # the row compared with Standard, so with the camera on Off the row was starred while the profile was not. The
@@ -264,20 +302,237 @@ DEBUG_LOG_RELEASES_ONLY = (r'^Written at shutter button event 5 \(a half-press a
 # camera's Off: the row is starred, as the profile is.
 NF_BYTE, NR_ROW_COLOR2, NR_SLOT_COLOR2 = 0x6295942d, 0x7e11, 32 + 64 + 51
 NR_ROW_STAR = lambda star: f'expect:isdef:{{ed_isdef}}:{NR_ROW_COLOR2:x}={0 if star else 1}'
-# The Blacks / Whites row (the eighth in Picture Mode) shows the camera's WB grid scene (element 24813) in the bottom
-# bar's holder, and Contrast, the next row, gets the bar's own scene (element 24771) back. gr_end does that at the end
+# COLOR names (2026-12-07, firmware/src/colornames.s): Shooting Menu 1 > Custom Mode > COLOR k (under C1..C5) > the Custom
+# Mode Name keyboard. CN_M is COLOR 1's name in M + 0x3CE00's record, C1_NAME the camera's own name for C1 (M + 8).
+# The keyboard opens on "1"; KB_Q types q, KB_END goes from the q key to End and presses it.
+CN_M, C1_NAME = 0x6295d510, 0x62920708
+CUSTOM_MODE = 'menu wait' + ' right' * 7 + ' wait ok wait'
+NAME_COLOR_1 = f'{CUSTOM_MODE}' + ' down' * 5 + ' wait ok wait'
+# The keyboard repeats an arrow that is still down when it has drawn the move, and om-emu (22b0dc9) holds a click that long:
+# press and release at once (kd: / ku:), one step a press.
+KB_DOWN, KB_LEFT = 'kd:down ku:down wait', 'kd:left ku:left wait'
+KB_Q, KB_END = f'{KB_DOWN} ok wait', f'{KB_DOWN} {KB_DOWN} {KB_LEFT} ok wait wait'
+MENU_OUT = 'menu wait menu wait menu wait s1 wait wait'
+CN_PICTURE_MODE = 'ok wait ok wait'
+TYPE_COLOR_1 = f's1 wait wait {NAME_COLOR_1} {KB_Q} ok wait {KB_END}'     # "qq"
+TITLE_IS_QQ = 'atmem:{cn_ttr}:a0=710071000000 ' + CN_PICTURE_MODE + ' expect:atmem menu wait wait s1 wait wait'
+NO_NAME_SHOWN = 'count:{cn_ttr}:* ' + CN_PICTURE_MODE + ' expect:count:{cn_ttr}=0 menu wait wait s1 wait wait'
+COLOR_NAME_LEAVES_C1 = (f's1 wait wait poke:{C1_NAME:x}=4142 poke:{C1_NAME | 0xa0000000:x}=4142 {NAME_COLOR_1} {KB_Q} {KB_END}'
+                        f' expect:mem:{CN_M:x}=7100 expect:mem:{C1_NAME:x}=414200' + ' up' * 5 + ' wait ok wait down down down ok wait'
+                        + ' delete wait' * 3 + f' {KB_Q} ok wait ok wait {KB_END}'
+                        f' expect:mem:{C1_NAME:x}=71717100 expect:mem:{CN_M:x}=7100 menu wait {MENU_OUT} poweroff')
+
+# ON_FILM puts look 1 on COLOR 1 (P + LIDX): a COLOR with a film, without loading FILM 1's values.
+ON_FILM = 'pokep:712=01'
+
+# Picture Mode's rows on COLOR 1-4 with their item ids, as pm_list (firmware/src/editor.s) lists them: the tests reach a
+# row by its place here. Five rows a page.
+PM_ROWS = {'Picture Mode': 111, 'Highlight & Shadow': 5398,
+           'Color wheel': 5397, 'Split toning': 5375, 'Color Mix': 5377, 'Channel Swap': 5374, 'WB Compensation': 5384,
+           'Contrast': 8, 'Sharpness': 7,
+           'Corrections': 5389, 'Shading': 5399, 'Glow': 5382, 'Halation': 5380,
+           'Film Grain': 5388, 'Border': 5381}
+# The Tone Curve (menu-order): the H&S row opens on the Tone page; INFO steps Tone -> Red -> Green -> Blue -> Tone.
+HS_TO_RGB = 'info wait'
+PM_PAGE, PM_ROW_TOP, PM_ROW_PITCH = 5, 84, 74   # rows a page; a row's '*' box: its top on the page and the step between rows
+_PM_AT = {name: i for i, name in enumerate(PM_ROWS)}
+def PM_MOVE(frm, to):
+    """The up or down presses, each with a wait, from Picture Mode row `frm` to row `to`."""
+    n = _PM_AT[to] - _PM_AT[frm]
+    return ' '.join(['down wait' if n > 0 else 'up wait'] * abs(n))
+PM_DOWN = lambda row: PM_MOVE('Picture Mode', row)
+def STAR_BOX(row):
+    """The box of the row's '*' (x 90..104) on its page."""
+    y = PM_ROW_TOP + PM_ROW_PITCH * (_PM_AT[row] % PM_PAGE)
+    return f'90,{y},104,{y + 16}'
+# The WB Compensation row (until the five-point curve the Blacks / Whites grid row, the
+# ninth, was checked here) shows the camera's WB grid scene (element 24813) in the bottom bar's holder, and Highlight
+# & Shadow, the next row, gets the bar's own scene (element 24771) back. gr_end does that at the end
 # of the screen update: a flash before it is camera-only (research/TESTING.md, "Past regressions").
 HOLDER_SCENE = lambda element: f'expect:mem:{{gr_cont}}+0*+308*+4={element & 255:02x}{element >> 8:02x}'
-GRID_ROW_AND_BACK = ('s1 wait wait ok wait ok wait ' + 'down wait ' * 7 + HOLDER_SCENE(24813) +
-                     ' down wait ' + HOLDER_SCENE(24771) + ' up wait ' + HOLDER_SCENE(24813) + ' poweroff')
-# WB Compensation (the sixth row) <-> Highlight & Shadow (the seventh): the holder's scene changes in the row refresh,
+GRID_ROW_AND_BACK = (f's1 wait wait ok wait ok wait {PM_DOWN("WB Compensation")} ' + HOLDER_SCENE(24813) +
+                     f' {PM_MOVE("WB Compensation", "Contrast")} ' + HOLDER_SCENE(24771) +
+                     f' {PM_MOVE("Contrast", "WB Compensation")} ' + HOLDER_SCENE(24813) + ' poweroff')
+# WB Compensation <-> the row under it (Contrast since menu-order; Highlight & Shadow before): the holder's scene changes in the row refresh,
 # not in the screen update. A scene set during the update makes the camera draw a pass without grid or curve before
 # the refresh (research/NOTES.md, "the one-frame flash"). Hits: gr_upd / gr_end to the update's end (pe_back /
 # pe_ret) holds no sc_set; each switch still sets the scene, which HOLDER_SCENE checks after each key.
-WB_HS_SWITCH = ('s1 wait wait ok wait ok wait ' + 'down wait ' * 5 + HOLDER_SCENE(24813) +
+WB_HS_SWITCH = (f's1 wait wait ok wait ok wait {PM_DOWN("WB Compensation")} ' + HOLDER_SCENE(24813) +
                 ' down wait ' + HOLDER_SCENE(24771) + ' up wait ' + HOLDER_SCENE(24813) +
                 ' down up down wait ' + HOLDER_SCENE(24771) + ' up down up wait ' + HOLDER_SCENE(24813) + ' poweroff')
 SCENE_IN_UPDATE = ('gr_upd', 'gr_end', 'sc_set', 'pe_back', 'pe_ret')
+# The Tone page (menu-order): on COLOR 1..4 the Highlight & Shadow row opens on our Tone curve, five points as the RGB
+# pages' dials: the front dial picks the point (sub -1 = the next one), the rear dial moves it (main +1 = up). Points:
+# Blacks (P + 79), Sh (978), Mid (977), Hi (976), Whites (P + 80); a point leaves the other four alone. INFO steps
+# Tone -> Red -> Green -> Blue -> Tone. The row above it is Contrast (its bar's scene in the holder, not the grid's).
+HS_ROW = f's1 wait wait ok wait ok wait {PM_DOWN("Highlight & Shadow")} '
+TONE_ON = 'expect:mem:{cv_on}=03000000 expect:mem:{b5_pg}=03'
+NEXT_PT = 'sub-1 wait '
+FIVE_POINT_PAGE = (HS_ROW + TONE_ON + ' main+1 wait expect:p:79=01 expect:val:978=0 '
+                   + NEXT_PT + 'main+1 wait expect:val:978=1 expect:val:977=0 '
+                   + NEXT_PT + 'main+1 wait main+1 wait expect:val:977=2 expect:val:976=0 '
+                   + NEXT_PT + 'main-1 wait expect:val:976=-1 '
+                   + NEXT_PT + 'main+1 wait expect:p:80=01 expect:p:79=01 expect:val:978=1 expect:val:977=2 '
+                   + NEXT_PT + 'main+1 wait expect:p:80=02 '
+                   f'{HS_TO_RGB} main+1 wait expect:p:79=01 expect:p:80=02 expect:val:978=1 expect:val:977=2 expect:val:976=-1 '
+                   f'{PM_MOVE("Highlight & Shadow", "Contrast")} ' + HOLDER_SCENE(24771) + ' poweroff')
+# Leaving the row from an RGB page: back on the row it opens on the Tone page again.
+FIVE_POINT_LEAVES = (HS_ROW + f'{HS_TO_RGB} down wait up wait {TONE_ON} main+1 wait expect:p:79=01 '
+                     'expect:val:978=0 poweroff')
+# The Tone page's header is the RGB pages' (Level / Pt in the camera's places, x 544..847): nothing left or right of it.
+FIVE_POINT_HEADER = (HS_ROW + 'expect:noink:494,84,540,140 expect:noink:848,84,896,140 expect:ink:546,112,610,138 '
+                     f'{HS_TO_RGB} expect:noink:494,84,540,140 expect:noink:848,84,896,140 poweroff')
+# Whites -7 lowers the curve's right end about 20 px under the graph's corner (10 x 7 / 1023 = 6.8 %, as the camera's
+# tone step applies it). The box is the graph's right edge there, empty under a straight curve.
+FIVE_POINT_WHITES_DRAWN = (HS_ROW + NEXT_PT * 4 + 'main-1 wait ' * 7 + 'expect:p:80=f9 expect:ink:836,162,842,178 poweroff')
+# Test 6 (camera c5: "star only when its changed from the film"): FILM 4 of the release's LOOKS.BIN has Blacks,
+# Whites and Sh as built (record +39, +40, +44). Its H&S row has no '*' until one of the five values leaves the
+# film's: Blacks by a dial and back, then Whites.
+HS_STAR_BOX = STAR_BOX('Highlight & Shadow')
+FILM4_HS = 's1 wait wait ok wait ok wait' + ' right wait' * 7 + ' ' + PM_DOWN('Highlight & Shadow') + ' '
+def FIVE_POINT_STAR(looks):
+    assert looks[32 + 64 * 3 + 39] and looks[32 + 64 * 3 + 44], 'FILM 4 needs Blacks and Sh as built for this test'
+    return (FILM4_HS + f'expect:noink:{HS_STAR_BOX} main+1 wait expect:ink:{HS_STAR_BOX} main-1 wait '
+            f'expect:noink:{HS_STAR_BOX} ' + NEXT_PT * 4 + f'main-1 wait expect:ink:{HS_STAR_BOX} poweroff')
+# What test 6 leaves alone: a COLOR with no film has the '*' as soon as a point is not 0, and loses it at 0.
+FIVE_POINT_STAR_NO_FILM = (HS_ROW + f'expect:noink:{HS_STAR_BOX} main+1 wait expect:p:79=01 expect:ink:{HS_STAR_BOX} '
+                           f'main-1 wait expect:p:79=00 expect:noink:{HS_STAR_BOX} poweroff')
+# Test 7 ("reset should go back to the film's values"): on FILM 4 (COLOR 1 here, so Sh is setting 978) the page's
+# "Reset [OK Hold]" guide is off as picked, on after a step, and OK held puts the film's values back: guide and '*'
+# off. The same for Whites.
+HS_RESET_BOX = '710,535,870,570'
+_SB = lambda v: v - 256 if v > 127 else v
+def FIVE_POINT_RESET(looks):
+    sh = _SB(looks[32 + 64 * 3 + 44])
+    assert sh and looks[32 + 64 * 3 + 40], 'FILM 4 needs Sh and Whites as built for this test'
+    return (FILM4_HS + NEXT_PT + f'expect:val:978={sh} expect:noink:{HS_RESET_BOX} main+1 wait '
+            f'expect:val:978={sh + 1} expect:ink:{HS_RESET_BOX} hold:ok wait wait expect:val:978={sh} '
+            f'expect:noink:{HS_RESET_BOX} expect:noink:{HS_STAR_BOX} poweroff')
+def FIVE_POINT_RESET_BW(looks):
+    return (FILM4_HS + NEXT_PT * 4 + f'expect:noink:{HS_RESET_BOX} main-1 wait expect:ink:{HS_RESET_BOX} '
+            f'expect:ink:{HS_STAR_BOX} hold:ok wait wait expect:noink:{HS_RESET_BOX} expect:noink:{HS_STAR_BOX} poweroff')
+# What test 7 leaves alone: on a COLOR with no film OK held gives 0, and the guide follows "not 0".
+FIVE_POINT_RESET_NO_FILM = (HS_ROW + NEXT_PT + f'expect:noink:{HS_RESET_BOX} main+1 wait expect:val:978=1 '
+                            f'expect:ink:{HS_RESET_BOX} hold:ok wait wait expect:val:978=0 expect:noink:{HS_RESET_BOX} poweroff')
+# Test 8 (camera c7: "the text on all the Info icons looks different"): the row's own guide is drawn to the camera's
+# "Mid [INFO]" (rgbpics.py guide5): on "Tone [INFO]" the white key is 60 px wide as the camera's, x 454..513, so its
+# right edge falls between x 513 and 514 (c7: 62 px, white on both).
+FIVE_POINT_GUIDE_KEY = HS_ROW + 'expect:noink:314,545,316,560 expect:ink:316,545,317,560 poweroff'   # #159 camera-titles-6: the guide 197 px left
+# Test 9 (the guide names the page that is on): "Tone" on the Tone page, LookLab's name for it, its edge at x TONE_X.
+# Back on the Tone page after the RGB pages, "Tone" again.
+TONE_X = 185   # #159 camera-titles-6: the guide 197 px left (was 382)
+FIVE_POINT_GUIDE_NAMES = (HS_ROW + f'expect:noink:{TONE_X - 4},540,{TONE_X - 1},566 expect:ink:{TONE_X},540,{TONE_X + 3},566 '
+                          f'{HS_TO_RGB} info wait info wait info wait expect:noink:{TONE_X - 4},540,{TONE_X - 1},566 '
+                          f'expect:ink:{TONE_X},540,{TONE_X + 3},566 poweroff')
+# INFO steps Tone -> Red -> Green -> Blue -> Tone. The H&S row's '*' counts the curves: up after a rear-dial click on
+# Red, down after one back.
+RGB_ON = lambda c: f'expect:mem:{{cv_on}}=01000000 expect:mem:{{cv_c}}={c:02x}'
+TONE_CURVE_STEPS = (HS_ROW + f'{TONE_ON} {HS_TO_RGB} {RGB_ON(0)} info wait {RGB_ON(1)} info wait {RGB_ON(2)} info wait '
+                    f'{TONE_ON} poweroff')
+TONE_CURVE_STAR = (HS_ROW + f'expect:noink:{HS_STAR_BOX} {HS_TO_RGB} main+1 wait expect:ink:{HS_STAR_BOX} '
+                   f'main-1 wait expect:noink:{HS_STAR_BOX} poweroff')
+# #201: the settings kept in the curves record (cv_ram) count for the COLOR's own '*' and Reset guide, and its reset clears
+# them. COLOR 1's slot is cv_ram + 0x10: the RGB curves (+0, the black and white filter at +1), the mix at +0x12, the flags
+# (Channel Swap in bits 3..5) at +0x18, G (grain strength and size, Halation Radius) at +0x19.
+PM_STAR_BOX, PM_RESET_BOX = '93,84,104,94', '710,400,870,430'
+PM_CHANGED = f'expect:ink:{PM_STAR_BOX} expect:ink:{PM_RESET_BOX}'
+PM_AS_MADE = f'expect:noink:{PM_STAR_BOX} expect:noink:{PM_RESET_BOX}'
+PM_OPEN = 's1 wait wait ok wait ok wait'
+CV_SLOT1 = lambda off, hexes: f'expect:mem:{{cv_ram}}+{0x10 + off:x}={hexes}'
+def PROFILE_STAR(row, change, back):
+    """COLOR 1's '*' and Reset guide with only `change` made on `row`, and both gone after `back`."""
+    there, home = PM_DOWN(row), PM_MOVE(row, 'Picture Mode')
+    return f'{PM_OPEN} {PM_AS_MADE} {there} {change} {home} {PM_CHANGED} {there} {back} {home} {PM_AS_MADE} poweroff'
+COLOR4_STAR = (PM_OPEN + ' right wait' * 3 + f' {PM_AS_MADE} {PM_DOWN("Color Mix")} main+1 wait '
+               f'{PM_MOVE("Color Mix", "Picture Mode")} {PM_CHANGED}' + ' left wait' * 3 + f' {PM_AS_MADE} poweroff')
+COLOR1_LIST_STAR = '143,520,157,530'                # COLOR 1's '*' in the list while FILM 1 is picked
+OWN_STAR_WITH_A_FILM_ON = (f'{PM_OPEN} {PM_DOWN("Color Mix")} main+1 wait {PM_MOVE("Color Mix", "Picture Mode")}'
+                           + ' right wait' * 4 + f' expect:ink:{COLOR1_LIST_STAR} poweroff')
+NO_OWN_STAR_WITH_A_FILM_ON = PM_OPEN + ' right wait' * 4 + f' expect:noink:{COLOR1_LIST_STAR} poweroff'
+# B&W on Color Channels, then Yellow on the Color Filter row, which is now under it (a click to the left on the front dial)
+BW_YELLOW = 'right wait down wait sub-1 wait'
+# One more `up` on the way back: the Color Filter row is in the list.
+PROFILE_RESET = (f'{HS_ROW}{HS_TO_RGB} main+1 wait {PM_MOVE("Highlight & Shadow", "Color Mix")} main+1 wait '
+                 f'down wait {BW_YELLOW} {PM_MOVE("Channel Swap", "Halation")} sub-1 wait down wait sub+1 wait '
+                 f'{PM_MOVE("Film Grain", "Picture Mode")} up wait {PM_CHANGED} hold:ok wait wait {PM_AS_MADE} '
+                 f'{CV_SLOT1(0, "00" * 24)} {CV_SLOT1(0x19, "00")} {PM_DOWN("Channel Swap")} '
+                 f'expect:noink:{STAR_BOX("Channel Swap")} poweroff')
+# One reset for Tone, Red, Green and Blue: every point of every page set, then OK held on the page `infos` INFOs on.
+TONE_ALL = 'main+1 wait ' + (NEXT_PT + 'main+1 wait ') * 4
+TONE_IS = lambda b, sh, mid, hi, w: (f'expect:p:79={b & 255:02x} expect:val:978={sh} expect:val:977={mid} expect:val:976={hi} '
+                                     f'expect:p:80={w & 255:02x}')
+def CURVES_RESET(infos):
+    return (HS_ROW + TONE_ALL + TONE_IS(1, 1, 1, 1, 1) + ' info wait main+1 wait' * 3 + ' info wait' * (infos + 1)
+            + f' expect:ink:{HS_RESET_BOX} hold:ok wait wait {TONE_IS(0, 0, 0, 0, 0)} {CV_SLOT1(0, "00" * 18)} '
+            f'expect:noink:{HS_RESET_BOX} expect:noink:{HS_STAR_BOX} poweroff')
+CURVES_RESET_ONLY_TONE = (HS_ROW + (NEXT_PT + 'main+1 wait ') * 3 + TONE_IS(0, 1, 1, 1, 0) + ' info wait hold:ok wait wait '
+                          f'{TONE_IS(0, 0, 0, 0, 0)} expect:noink:{HS_RESET_BOX} poweroff')
+# A dial turned on Red with OK still held after the reset moves Red's point only, not Tone's.
+CURVES_RESET_THEN_DIAL = (HS_ROW + 'info wait main+1 wait ok:down wait wait wait main+1 wait main+1 wait ok:up wait '
+                          f'{TONE_IS(0, 0, 0, 0, 0)} {CV_SLOT1(0, "02" + "00" * 17)} poweroff')
+# The guide is up on each of the four pages when only another one has a change.
+CURVES_GUIDE_SHARED = (HS_ROW + f'main+1 wait info wait expect:ink:{HS_RESET_BOX} info wait expect:ink:{HS_RESET_BOX} '
+                       f'info wait expect:ink:{HS_RESET_BOX} info wait main-1 wait expect:noink:{HS_RESET_BOX} '
+                       f'info wait main+1 wait info wait info wait info wait expect:ink:{HS_RESET_BOX} poweroff')
+CURVES_RESET_KEEPS = (f'{PM_OPEN} {PM_DOWN("Color Mix")} main+1 wait down wait {BW_YELLOW} up wait '
+                      f'{PM_MOVE("Channel Swap", "Highlight & Shadow")} expect:noink:{HS_STAR_BOX} expect:noink:{HS_RESET_BOX} '
+                      f'main+1 wait expect:ink:{HS_STAR_BOX} hold:ok wait wait {TONE_IS(0, 0, 0, 0, 0)} '
+                      f'expect:noink:{HS_STAR_BOX} {CV_SLOT1(1, "01")} {CV_SLOT1(0x12, "0001")} '
+                      f'{PM_MOVE("Highlight & Shadow", "Channel Swap")} '
+                      f'expect:ink:{STAR_BOX("Channel Swap")} poweroff')
+# FILM 1 with CURVES_F1's built-in curves: no guide as built; a reset on Red after changes on Tone and Red gives the film's.
+def CURVES_RESET_FILM(looks):
+    rec = looks[32:96]
+    built = TONE_IS(_SB(rec[39]), _SB(rec[44]), _SB(rec[45]), _SB(rec[46]), _SB(rec[40]))
+    red = CV_SLOT1(0, '0000010300ff')
+    return (f's1 wait wait {PICK_FILM_1} s1 wait wait ok wait ok wait {PM_DOWN("Highlight & Shadow")} {built} {red} '
+            f'expect:noink:{HS_RESET_BOX} info wait expect:noink:{HS_RESET_BOX} info wait info wait info wait '
+            f'{NEXT_PT * 2}main-1 wait info wait main-1 wait expect:ink:{HS_RESET_BOX} hold:ok wait wait {built} {red} '
+            f'expect:noink:{HS_RESET_BOX} expect:noink:{HS_STAR_BOX} poweroff')
+# A film reset (OK held on its name) puts back the film as built and leaves the COLOR's own settings alone: COLOR 1 has
+# Clarity 1 of its own, FILM 1 gets Glow 2, its reset gives 0, and COLOR 1 still has Clarity 1 (slot +49, P + 81).
+FILM_RESET_KEEPS_OWN = (f'{PM_OPEN} {PM_DOWN("Glow")} {{clarity}} expect:p:81=01 {PM_MOVE("Glow", "Picture Mode")}' + ' right wait' * 4
+                        + f' expect:p:81=00 {PM_DOWN("Glow")} {{glow}} {{glow}} expect:p:81=fe {PM_MOVE("Glow", "Picture Mode")} '
+                        f'hold:ok wait wait expect:p:81=00' + ' left wait' * 4 + ' expect:p:81=01 poweroff'
+                        ).format(clarity='main+1 wait', glow='main-1 wait')
+# The RGB pages' background (menu-order): one graph picture for the curve pages (rgbpics.rgb_graph) in the camera's grey
+# graph's place, its two tints set per page (cv_tset): above the diagonal the colour's, below its complement's, as
+# translucent as the camera's grey
+# (luma over om-emu's dark menu, the graph's top-left corner and near the diagonal above it, then the same below: red 41
+# / cyan 57, green 53 / magenta 45, blue 43 / yellow 65). The Tone page keeps the camera's grey (29) everywhere.
+TC_HALVES = lambda a, b: (f'expect:pxy:554,160,{a - 3},{a + 3} expect:pxy:680,290,{a - 3},{a + 3} '
+                          f'expect:pxy:834,440,{b - 3},{b + 3} expect:pxy:708,310,{b - 3},{b + 3}')
+TONE_CURVE_TINT = (HS_ROW + f'{TC_HALVES(29, 29)} info wait {TC_HALVES(41, 57)} info wait {TC_HALVES(53, 45)} '
+                   f'info wait {TC_HALVES(43, 65)} poweroff')
+# Blacks +7 drawn as the camera's tone step applies it (menu-order): the black end lifted 8 x 7 / 1023 = 5.5 %
+# (16 px), not 16 % (49 px, the drawing before).
+FIVE_POINT_BLACKS_AS_APPLIED = (HS_ROW + 'main+1 wait ' * 7 + 'expect:p:79=07 '
+                                'expect:ink:544,426,552,440 expect:noink:556,388,566,406 poweroff')
+
+# The end points drawn whole over the graph's edge (menu-order): the Tone page's black point at the bottom-left corner
+# (544, 449) shows below the graph from the first draw (y 452, x 539..549). Past the curve's end (Blacks -7: the curve
+# is 0 up to about 6 %) it slides right along the bottom (x 559..569), the corner left empty. Whites +7 slides the
+# white point left along the top (y 146, x 819..827). The same on an RGB page (Red's black point -7, x 557..567).
+TONE_END_DOT_WHOLE = HS_ROW + 'expect:ink:536,452,548,452 poweroff'
+TONE_BLACK_DOT_SLIDES = (HS_ROW + 'main-1 wait ' * 7 + 'expect:p:79=f9 expect:ink:552,452,566,452 '
+                         'expect:noink:530,452,538,454 poweroff')
+TONE_WHITE_DOT_SLIDES = (HS_ROW + NEXT_PT * 4 + 'main+1 wait ' * 7 + 'expect:p:80=07 expect:ink:812,146,826,146 '
+                         'expect:noink:840,144,852,146 poweroff')
+RGB_BLACK_DOT_SLIDES = (HS_ROW + f'{HS_TO_RGB} ' + 'main-1 wait ' * 7 + 'expect:ink:550,452,565,452 '
+                        'expect:noink:530,452,538,454 poweroff')
+
+# The curve pages' title (menu-order): "Curves" over the INFO guide, where the camera's own titles are (x 400..500,
+# rows 460..493), on the Tone page and on the RGB pages; the guide's frame and key stay in place (FIVE_POINT_GUIDE_KEY).
+CURVES_TITLE = HS_ROW + f'expect:ink:165,470,270,490 {HS_TO_RGB} expect:ink:165,470,270,490 poweroff'   # #159 camera-titles-5: at the left
+# One grid on every curve page (menu-order): lines every 75 px (luma 102) on the Tone page as on the RGB pages (the
+# camera's graph had only the middle ones), and on the RGB pages the points not selected grey (102) as on the Tone
+# page, the selected one white.
+# menu-order ("should say Tone, then Red, then Green, then Blue"): the RGB pages' guide names the colour (a
+# white pixel of each word where the other two words have none)
+GUIDE_RGB = 'expect:pxy:250,535,240,255 info wait expect:pxy:315,535,240,255 info wait expect:pxy:210,537,240,255'   # #159 camera-titles-6: the guide 197 px left
+CURVES_GUIDE_COLOUR = HS_ROW + f'{HS_TO_RGB} {GUIDE_RGB} poweroff'
+CURVES_GRID = (HS_ROW + f'expect:pxy:619,250,95,110 {HS_TO_RGB} expect:pxy:619,250,95,110 expect:pxy:694,300,95,110 '
+               'expect:pxy:544,449,240,255 poweroff')
 
 
 def no_scene_set_in_update(hits):
@@ -307,65 +562,335 @@ VDESC = 0xa4cf688c                # the dial label ("Vivid"), 70 x 30
 import mkicons, mklabels  # noqa: E402
 LABEL_SIZE = {t: len(mklabels.encode11(bytes(mklabels.render(mklabels.bitmap(t)).flatten()), 70, 30))
               for t in ('Sat', 'Hue', 'Lum', 'Tint')}
+LABEL_SIZE['blank'] = len(mklabels.encode11(bytes(70 * 30), 70, 30))   # v0.41-a2: the Balance step's empty label
 LABEL_IS = lambda name: f'expect:mem:{VDESC + 12:x}={U32(LABEL_SIZE[name])}'
-OPEN_WHEEL = 's1 ok ok down down down wait'
-WHEEL_PAGE_LABELS = (f'{OPEN_WHEEL} {LABEL_IS("Sat")} info wait {LABEL_IS("Sat")} info wait {LABEL_IS("Hue")} '
-                     f'info wait {LABEL_IS("Lum")} info wait {LABEL_IS("Tint")} info wait {LABEL_IS("Tint")} '
-                     f'info wait {LABEL_IS("Sat")} poweroff')
-# On Saturation, GDESC (a single color) reads "Saturation [INFO]" and SDESC (ALL, 175 wide while ours) "Sat. All
-# [INFO]", whether the dial or INFO turned ALL on. Off Saturation, SDESC is the camera's again.
+OPEN_WHEEL = f"s1 ok ok {'down ' * _PM_AT['Color wheel']}wait"
+# wheel-hsl-view h4: Hue -> Sat -> Lum -> Hue (feature/picture-mode: by INFO, was Delete). split-tone row: the tint wheels (Shadows, Highlights) are
+# the next row's, stepped by INFO there; back on the wheel row the label is Hue again (fix/hsl-start-on-hue: the row opens
+# on Hue, the first of H -> S -> L; before, on Saturation).
+OPEN_SPLIT = f'{OPEN_WHEEL} down wait'
+WHEEL_PAGE_LABELS = (f'{OPEN_WHEEL} {LABEL_IS("Hue")} info wait {LABEL_IS("Sat")} info wait {LABEL_IS("Lum")} '
+                     f'info wait {LABEL_IS("Hue")} down wait {LABEL_IS("Tint")} info wait {LABEL_IS("blank")} '   # v0.41-a2: Balance, no "Tint"
+                     f'info wait {LABEL_IS("Tint")} up wait {LABEL_IS("Hue")} poweroff')
+# On Saturation, GDESC (a single color) reads "Saturation [INFO]" (wheel-hsl-view: the H / S / L bar in its place) and
+# SDESC (all colors: never shown, the dial steps over it) stays the camera's.
 GDESC, SDESC = 0xa49ecdf8, 0xa49edf88
-_SAT_PICS = mkicons.sat_pictures()
-SATURATION_GUIDE, SAT_ALL_GUIDE = (len(mkicons.encode11(bytes(a.flatten().tolist()), 175, 50)) for a in _SAT_PICS[1:])
+# wheel-hsl-view: on the Color (one colour), Hue and Luminance pages GDESC holds the H / S / L bar of the colour under
+# the cursor, byte for byte as card/mkhbar.py draws it (the page's field framed). Shadows gets its own guide back, and
+# the half-press the camera's.
+import mkguides, mkhbar  # noqa: E402
+_HB = mkhbar.pieces()
+HBAR_IS = lambda c, h, s, l, axis: (lambda b: f'expect:mem:{GDESC + 2:x}={U16(mkhbar.PW)}{U16(mkhbar.PH)} '
+                                             f'expect:mem:{GDESC + 12:x}={U32(len(b))} expect:mem:{GDESC:x}+10*={b.hex()}')(
+    mkhbar.stream(c, h, s, l, axis, _HB))
+# split-tone bar w7 (2026-11-23): on the Split toning row the guide's descriptor holds card/mkstwheel.py's bar (the
+# H / S / L bar's place and style: S Shadows strength, B Tone Balance, H Highlights strength), byte for byte, for COLOR
+# k's Shadows colour / strength, Highlights colour / strength (strength 0..10), Tone Balance and the page mode (0
+# Shadows, 1 Highlights, 2 Balance); its colours in hv_buf (HV_ST). The guide widgets' static
+# rectangles: the band's and the bar's (GUIDE_PLACE).
+import mkstwheel  # noqa: E402
+_ST = mkstwheel.pieces()
+RECT_IS = lambda a, xv, xr, y, w, h: f'expect:mem:{a:x}={U16(xv)}{U16(y)}{U16(w)}{U16(h)}{U16(xr)}{U16(y)}{U16(w)}{U16(h)}'
+# menu-order: the frame's rectangle the camera's slider band's (viewfinder 800 x 90, rear 900 x 90 at y 510)
+GUIDE_PLACE = (f'expect:mem:61451e40={U16(0)}{U16(510)}{U16(800)}{U16(90)}{U16(0)}{U16(510)}{U16(900)}{U16(90)} '
+               f'{RECT_IS(0x61451e50, 5, 55, 509, mkhbar.PW, mkhbar.PH)}')   # v0.41-a3: + the hint's 50 rows; #159: 790 wide at x 5 / 55, 91 rows at y 509
+STRIP_IS = lambda sc, ss, hc, hs, b, mode: (lambda s: f'expect:mem:{GDESC + 2:x}={U16(mkhbar.PW)}{U16(mkhbar.PH)} '
+                                                       f'expect:mem:{GDESC + 12:x}={U32(len(s))} expect:mem:{GDESC:x}+10*={s.hex()}')(
+    mkstwheel.stream(sc, ss, hc, hs, b, mode, _ST))
+# menu-order: the Halation and Film Grain pages (card/mkrowpage.py) in the same picture, byte for byte: page p (0
+# Halation, 1 Film Grain), Strength s, Radius / Size b (1..3)
+import mkrowpage  # noqa: E402
+_PG = mkrowpage.pieces()
+# ... and its sliders' knob colour in palette 62's spare entry (mkrowpage.pal: lime on both pages)
+PAGE_COLOURS = lambda p: f'expect:mem:{mkhbar.PAL_TABLE + 4 * mkhbar.SLOT0:x}=' + ''.join(U32(c) for c in mkrowpage.pal(p))
+PAGE_V = lambda p, v0, v1: (lambda x: f'expect:mem:{GDESC + 2:x}={U16(mkhbar.PW)}{U16(mkhbar.PH)} '
+                                       f'expect:mem:{GDESC + 12:x}={U32(len(x))} expect:mem:{GDESC:x}+10*={x.hex()}')(
+    mkrowpage.stream(p, v0, v1, _PG))
+PAGE_IS = lambda p, s, b: PAGE_V(p, s, b - 1)     # Halation / Film Grain: Strength s, Radius / Size b (1..3)
+# hsl-swatches: the bars' colours (card/mkhbar.py hsl_colours, card/mkstwheel.py split_colours): the swatch in palette 62's
+# entry HB_SLOT0 (hvbars.s hv_sw; on the screen: its middle, rear (177, 554), differs from the bar's ground at (157,
+# 525), and the camera's swatch beside "Color", its middle (747, 127), is the same), and what hvbars.s paints in the sliders' windows (camera only: om-emu does not run CPU 1's renderer): hv_buf's
+# kind (1 H / S / L, 2 Split toning, 3 its Balance step, 0 nothing), the buffer it goes with (the bar's stream, as in GDESC) and the
+# published stops (card/mkhbar.py hv_body)
+HV_IS = lambda kind, cols, stream: (f'expect:mem:{mkhbar.PAL_TABLE + 4 * mkhbar.SW:x}={U32(mkhbar.sw_argb(cols))} '
+                                    f'expect:pxdiff:177,554,157,525 '
+                                    f'expect:mem:{{hv_buf}}={U32(kind)} expect:mem:{{hv_buf}}+4*={stream[:16].hex()} '
+                                    f'expect:mem:{{hv_buf}}+8*={"".join(U32(x) for x in mkhbar.hv_body(cols))}')
+HV_HSL = lambda c, h, s, l, axis: HV_IS(1, mkhbar.hsl_colours(c, h, s, l), mkhbar.stream(c, h, s, l, axis, _HB))
+HV_ST = lambda sc, ss, hc, hs, b, mode, cur=None: HV_IS(3 if mode == 2 else 2, mkstwheel.split_colours(sc, ss, hc, hs, b, mode, cur),
+                                             mkstwheel.stream(sc, ss, hc, hs, b, mode, _ST))
+HV_OFF = 'expect:mem:{hv_buf}=00000000'
+SHADOWS_GUIDE = len(mkguides.encode11(bytes(mkguides.build('Shadows').flatten()), 175, 50))
+WHEEL_HSL_BAR = (f'{OPEN_WHEEL} {HBAR_IS(0, 0, 0, 0, 2)} info wait {HBAR_IS(0, 0, 0, 0, 0)} main+1 wait main+1 wait main+1 wait {HBAR_IS(0, 0, 3, 0, 0)} '
+                 f'info wait info wait {HBAR_IS(0, 0, 3, 0, 2)} main+1 wait main+1 wait {HBAR_IS(0, 2, 3, 0, 2)} '
+                 f'sub-1 wait {HBAR_IS(1, 0, 0, 0, 2)} sub+1 wait info wait info wait main-1 wait {HBAR_IS(0, 2, 3, -1, 1)} '
+                 f'down wait {STRIP_IS(0, 0, 0, 0, 0, 0)} '
+                 f's1 wait expect:mem:{GDESC + 2:x}={U16(175)}{U16(50)} '
+                 f'expect:mem:{GDESC + 12:x}={U32(4022)}{U32(0xa49ebe40)} poweroff')
+# the H and L sliders follow the Saturation down to -5; the swatch keeps the colour it has at H, S, L 0 (card/mkhbar.py
+# hsl_colours)
+HSL_LOW_SAT = (f'{OPEN_WHEEL} info wait {"main-1 wait " * 5}{HV_HSL(0, 0, -5, 0, 0)} '
+               f'expect:mem:{mkhbar.PAL_TABLE + 4 * mkhbar.SW:x}={U32(mkhbar.sw_argb(mkhbar.hsl_colours(0, 0, 0, 0)))} poweroff')
+# hsl-swatches: the bar's colours (hv_buf, HV_HSL) follow the colour under the cursor and its H / S / L, each step
+WHEEL_BAR_COLOURS = (f'{OPEN_WHEEL} {HV_HSL(0, 0, 0, 0, 2)} info wait {HV_HSL(0, 0, 0, 0, 0)} info wait info wait main+1 wait main+1 wait '
+                     f'{HV_HSL(0, 2, 0, 0, 2)} sub-1 wait {HV_HSL(1, 0, 0, 0, 2)} poweroff')
+# feature/picture-mode (owner: "the info button should cycle through the H/S/L"): INFO steps the HSL pages in the
+# bar's order H -> S -> L (P+AXIS 2 Hue -> 0 Saturation -> 1 Luminance -> 2; h4's order, which was Delete's), one
+# colour kept (cursor 2197 = 1). Delete on another Picture Mode row does nothing (the next INFO on the wheel is a
+# plain INFO: it steps, all colours stay off).
+AXIS_IS = lambda a: f'expect:p:684={a:02x}'
+WHEEL_INFO_STEPS_HSL = (f'{OPEN_WHEEL} {AXIS_IS(2)} info wait {AXIS_IS(0)} info wait {AXIS_IS(1)} '
+                        f'info wait {AXIS_IS(2)} info wait {AXIS_IS(0)} expect:val:2197=1 poweroff')
+# fix/hsl-start-on-hue (owner, 2026-12-15: "it always defaults to the S when in reality it should default to H"): each
+# arrival on the colour wheel row opens it on Hue (P+AXIS 2, dial label Hue, the bar's H field), the first of the bar's
+# H -> S -> L. The rear dial there sets the Hue (the bar's h), not the Saturation (setting 928). Coming back from the
+# row above, from the Split toning row below and after leaving Picture Mode, it opens on Hue again, the Hue kept.
+WHEEL_OPENS_ON_HUE = (f'{OPEN_WHEEL} {AXIS_IS(2)} {LABEL_IS("Hue")} {HBAR_IS(0, 0, 0, 0, 2)} main+1 wait '
+                      f'{HBAR_IS(0, 1, 0, 0, 2)} expect:val:928=0 info wait {AXIS_IS(0)} up wait down wait {AXIS_IS(2)} '
+                      f'{LABEL_IS("Hue")} {HBAR_IS(0, 1, 0, 0, 2)} info wait info wait {AXIS_IS(1)} down wait up wait '
+                      f'{AXIS_IS(2)} {LABEL_IS("Hue")} menu wait menu wait s1 wait wait {OPEN_WHEEL} {AXIS_IS(2)} '
+                      f'{HBAR_IS(0, 1, 0, 0, 2)} poweroff')
+WHEEL_DELETE_OFF_ROW = (f'{OPEN_WHEEL} down wait down wait delete wait up wait up wait {AXIS_IS(2)} info wait {AXIS_IS(0)} '
+                        f'expect:val:2197=1 poweroff')
+# split-tone row (2026-11-22): the Shadows / Highlights wheels are their own Picture Mode row, right under the colour
+# wheel's. The row opens the wheel on Shadows (P+AXIS 5: dial label Tint, the Shadows guide), INFO steps Shadows <->
+# Highlights (6), Delete does nothing there, and each arrival starts on Shadows again. The colour wheel row is back on
+# Hue when you return to it (fix/hsl-start-on-hue; before, Saturation).
+HIGHLIGHTS_GUIDE = len(mkguides.encode11(bytes(mkguides.build('Highlights').flatten()), 175, 50))
+GUIDE_IS = lambda size: f'expect:mem:{GDESC + 2:x}={U16(175)}{U16(50)} expect:mem:{GDESC + 12:x}={U32(size)}'
+SPLIT_ROW_OPENS = (f'{OPEN_SPLIT} {AXIS_IS(5)} {LABEL_IS("Tint")} {STRIP_IS(0, 0, 0, 0, 0, 0)} up wait {AXIS_IS(2)} {GUIDE_PLACE} '
+                   f'{LABEL_IS("Hue")} info wait {AXIS_IS(0)} down wait {AXIS_IS(5)} info wait {AXIS_IS(6)} '
+                   f'down wait up wait {AXIS_IS(5)} up wait {AXIS_IS(2)} poweroff')
+SPLIT_ROW_INFO = (f'{OPEN_SPLIT} info wait {AXIS_IS(6)} {STRIP_IS(0, 0, 0, 0, 0, 2)} info wait {AXIS_IS(6)} '
+                  f'{STRIP_IS(0, 0, 0, 0, 0, 1)} info wait {AXIS_IS(5)} {STRIP_IS(0, 0, 0, 0, 0, 0)} delete wait {AXIS_IS(5)} '
+                  f'info wait {AXIS_IS(6)} {STRIP_IS(0, 0, 0, 0, 0, 2)} up wait down wait {AXIS_IS(5)} '
+                  f'{STRIP_IS(0, 0, 0, 0, 0, 0)} poweroff')
+# The rear dial on the row sets the page's tint: COLOR 1's slot +55..+58 (P + 87: Shadows colour, strength code,
+# Highlights colour, strength code; three clicks = strength 3 = code -2, one click = code -1), where the wheel pages
+# kept them since v0.26. The colour wheel's own values stay: Saturation of the first colour (setting 928) 0, the
+# H / S / L bar 0 / 0 / 0.
+TINTS_ARE = lambda hx: f'expect:p:87={hx}'
+SPLIT_ROW_DIAL = (f'{OPEN_SPLIT} {TINTS_ARE("00000000")} main+1 wait main+1 wait main+1 wait {TINTS_ARE("00fe0000")} '
+                  f'info wait info wait main+1 wait {TINTS_ARE("00fe00ff")} expect:val:928=0 up wait {AXIS_IS(2)} '
+                  f'{HBAR_IS(0, 0, 0, 0, 2)} {TINTS_ARE("00fe00ff")} poweroff')
+# The row's '*' (rear screen, right of its picture; the box is plain without it) follows the tints alone, and the colour
+# wheel row's '*' the wheel's values alone (before: one row, one '*' for both).
+SPLIT_STAR, WHEEL_STAR = STAR_BOX('Split toning'), STAR_BOX('Color wheel')
+SPLIT_ROW_STAR = (f'{OPEN_SPLIT} expect:noink:{SPLIT_STAR} main+1 wait expect:ink:{SPLIT_STAR} up wait '
+                  f'expect:noink:{WHEEL_STAR} expect:ink:{SPLIT_STAR} main+1 wait expect:ink:{WHEEL_STAR} poweroff')
+# #175 (htreguier; owner, 2026-12-15: "Shorter bars"): the H / S / L and Split toning bars end left of the camera's
+# "Reset [OK Hold]" (rear x 604..783, y 528..577): nothing beside it, changed or not.
+# hsl-swatches (camera, 2026-12-15): the camera draws the hint before the band, which hid it; rowtitle.s rt_reset draws it
+# again over the bars' picture. Shown on a changed page, gone once the value is back.
+RESET_HINT = '602,526,785,579'
+RESET_BESIDE = 'expect:noink:575,514,601,577 expect:noink:786,514,845,577'
+RESET_ON = f'expect:ink:{RESET_HINT} {RESET_BESIDE}'
+RESET_OFF = f'expect:noink:{RESET_HINT} {RESET_BESIDE}'
+BARS_CLEAR_RESET = (f'{OPEN_WHEEL} {RESET_OFF} main+1 wait {RESET_BESIDE} expect:ink:150,514,560,577 sub+1 wait '
+                    f'{RESET_BESIDE} sub-1 wait down wait main+1 wait {RESET_BESIDE} expect:ink:150,514,560,577 poweroff')
+RESET_OVER_THE_BAND = (f'{OPEN_WHEEL} {RESET_OFF} main+1 wait {RESET_ON} main-1 wait {RESET_OFF} '
+                       f'down wait {RESET_OFF} main+1 wait {RESET_ON} main-1 wait {RESET_OFF} poweroff')
+# picture-mode p3 (owner, p2 on the camera: "lets just remove the delete key. spinning the wheel does it good
+# enough"): Delete does nothing on the colour wheel, on any page. The front dial on Hue (the page it opens on) steps
+# from colour 1 to 12 and back.
+WHEEL_DELETE_NOTHING = (f'{OPEN_WHEEL} delete wait {AXIS_IS(2)} expect:val:2197=1 sub+1 wait expect:val:2197=12 '
+                        f'delete wait {AXIS_IS(2)} expect:val:2197=12 sub-1 wait expect:val:2197=1 {HBAR_IS(0, 0, 0, 0, 2)} '
+                        f'info wait {AXIS_IS(0)} delete wait {AXIS_IS(0)} info wait {AXIS_IS(1)} delete wait {AXIS_IS(1)} '
+                        f'expect:val:2197=1 poweroff')
+# w7: the bar follows the tints and Tone Balance: strength 3 on Shadows' first colour; the front dial to colour 2 and a
+# click there makes it the tint (strength 1); INFO -> Balance: the dial sets Tone Balance (slot +33, P + 65), the
+# tints stay; INFO -> Highlights: strength 2 on colour 2; Tone Balance +1 on the Balance step again; the H / S / L bar is back
+# (its colours, its place) on the colour wheel row. Each bar's colours in hv_buf (HV_ST, HV_HSL).
+SPLIT_STRIP = (f'{OPEN_SPLIT} {STRIP_IS(0, 0, 0, 0, 0, 0)} {HV_ST(0, 0, 0, 0, 0, 0)} main+1 wait main+1 wait main+1 wait '
+               f'{STRIP_IS(0, 3, 0, 0, 0, 0)} {HV_ST(0, 3, 0, 0, 0, 0)} sub-1 wait sub-1 wait main+1 wait '
+               f'{STRIP_IS(2, 1, 0, 0, 0, 0)} info wait {STRIP_IS(2, 1, 0, 0, 0, 2)} {HV_ST(2, 1, 0, 0, 0, 2)} main-1 wait '
+               f'{STRIP_IS(2, 1, 0, 0, -1, 2)} expect:p:65=ff {TINTS_ARE("02ff0000")} info wait {STRIP_IS(2, 1, 0, 0, -1, 1)} '
+               f'main+1 wait main+1 wait {STRIP_IS(2, 1, 2, 2, -1, 1)} {HV_ST(2, 1, 2, 2, -1, 1)} info wait info wait main+1 wait '
+               f'info wait {STRIP_IS(2, 1, 2, 2, 0, 1)} up wait {HBAR_IS(2, 0, 0, 0, 2)} {HV_HSL(2, 0, 0, 0, 2)} {GUIDE_PLACE} down wait '
+               f'{STRIP_IS(2, 1, 2, 2, 0, 0)} {HV_ST(2, 1, 2, 2, 0, 0)} poweroff')
+# w8 (owner, w7 on the camera): on the Balance step the front dial does nothing (the cursor 2197 + k and the bar stay);
+# when INFO goes to Shadows or Highlights the cursor goes back to that tint's colour (value = slice + 1), when it has one.
+CUR_IS = lambda v: f'expect:val:2197={v}'
+SPLIT_BALANCE_NO_DIAL = (f'{OPEN_SPLIT} sub-1 wait sub-1 wait main+1 wait {CUR_IS(3)} info wait {STRIP_IS(2, 1, 0, 0, 0, 2)} '
+                         f'sub-1 wait sub+1 wait sub+1 wait {CUR_IS(3)} {STRIP_IS(2, 1, 0, 0, 0, 2)} poweroff')
+SPLIT_CURSOR_BACK = (f'{OPEN_SPLIT} sub-1 wait sub-1 wait main+1 wait {CUR_IS(3)} info wait info wait {AXIS_IS(6)} {CUR_IS(3)} '
+                     f'sub-1 wait sub-1 wait sub-1 wait main+1 wait {CUR_IS(6)} {TINTS_ARE("02ff05ff")} info wait {AXIS_IS(5)} '
+                     f'{CUR_IS(3)} info wait {CUR_IS(3)} info wait {AXIS_IS(6)} {CUR_IS(6)} poweroff')
+# The bars' middle is the band's, y 554.5: the swatch box's outline (black, over white) rows 536 and 573, the ground
+# outside them (docs/DESIGN.md B3).
+BAR_CENTRED = ('expect:pxsame:177,535,177,574 expect:pxsame:177,536,177,573 expect:pxsame:177,537,177,572 '
+               'expect:pxdiff:177,535,177,536 expect:pxdiff:177,573,177,574 expect:pxdiff:177,536,177,537')
+# The swatch beside "Color" (the camera's 6 pictures, TSW) shows the bar's swatch on the colour wheel and Split toning
+# rows, on Split toning the colour the dials are on, and is the camera's again after Picture Mode closes.
+TSW = [0xa4cf6ac4 + 284 * i for i in range(6)]
+SWATCHES_SAME = 'expect:pxsame:747,127,177,554'
+TSW_STOCK = ' '.join(f'expect:mem:{d + 12:x}={U32(260)}{U32(d - 260)}' for d in TSW)
+SWATCH_MATCHES = (f'{OPEN_WHEEL} {SWATCHES_SAME} main+1 wait main+1 wait {SWATCHES_SAME} sub-1 wait {SWATCHES_SAME} '
+                  f'sub-1 wait {SWATCHES_SAME} info wait main-1 wait main-1 wait {SWATCHES_SAME} down wait {SWATCHES_SAME} '
+                  f'main+1 wait {SWATCHES_SAME} sub-1 wait sub-1 wait {CUR_IS(5)} {HV_ST(2, 1, 0, 0, 0, 0, 4)} {SWATCHES_SAME} '
+                  f's1 wait wait {TSW_STOCK} poweroff')
+# After INFO put the cursor back on Shadows' colour, the dials work from it: the rear dial changes that tint (it wrote
+# Highlights' colour over it), the front dial steps from its slice.
+SPLIT_DIALS_AFTER_INFO = (f'{OPEN_SPLIT} main+1 wait info wait info wait {AXIS_IS(6)} sub-1 wait sub-1 wait main+1 wait '
+                          f'{TINTS_ARE("00ff02ff")} info wait {AXIS_IS(5)} {CUR_IS(1)} main+1 wait {TINTS_ARE("000102ff")} '
+                          f'sub-1 wait {CUR_IS(2)} main+1 wait {TINTS_ARE("01ff02ff")} info wait info wait {AXIS_IS(6)} '
+                          f'{CUR_IS(3)} main+1 wait {TINTS_ARE("01ff0201")} poweroff')
+# w7 / p4: the camera's own wheel stays on the Split toning row's Shadows and Highlights (as on the colour wheel row),
+# and on its Balance step too (hv_bg dims it, camera only): the display update
+# (0x60b1ced8) gets d0 = 0 ("the wheel") on the row's three steps, 1 on the rows without a wheel.
+SPLIT_KEEPS_WHEEL = f'{OPEN_WHEEL} down wait main+1 wait info wait main+1 wait info wait info wait up wait poweroff'
+def split_row_keeps_wheel(hits):
+    got = [(step, d0) for _, _, step, d0 in hits if step in ('down', 'main+1', 'info', 'up')]
+    want = [('down', 1)] * (_PM_AT['Color wheel'] - 1) + [('down', 0), ('down', 0), ('main+1', 0), ('info', 0),
+                                                           ('main+1', 0), ('info', 0), ('info', 0), ('up', 0)]
+    return [] if got == want else [f'the display update\'s "no wheel" argument per step: {got}, not {want}']
+# The row pages run on the Balance step's footing (rowpages.s) but ask for no camera wheel: down every row, the
+# display update gets "the wheel" (d0 = 0) on the Color wheel, Split toning and Color Mix rows alone.
+ROWS_NO_WHEEL = 's1 ok ok wait ' + 'down wait ' * (len(PM_ROWS) - 1) + 'poweroff'
+def only_wheel_rows_ask(hits):
+    got = [d0 for _, _, step, d0 in hits if step == 'down']
+    return [] if got.count(0) == 3 else [f'the display update\'s "no wheel" argument per row: {got}, three 0s wanted']
+# p4: Tone Balance set on the Balance step is kept (saved at the half-press, there after a power cycle) and shows
+# on the bar's B field and in P + 65 as before.
+BALANCE_KEPT = (f'{OPEN_SPLIT} info wait main+1 wait main+1 wait expect:p:65=02 {STRIP_IS(0, 0, 0, 0, 2, 2)} '
+                f'menu wait wait s1 wait wait poweroff')
+BALANCE_KEPT_AGAIN = f's1 wait wait expect:p:65=02 {OPEN_SPLIT} {STRIP_IS(0, 0, 0, 0, 2, 0)} info wait {STRIP_IS(0, 0, 0, 0, 2, 2)} poweroff'
+# v0.41-a2 (Fanatic on Discord, owner: "lets make these happen"): on the Balance step the camera's right-hand "Color"
+# (front dial mark, word, swatch) and "Tint" with its value go too; the bar's B field shows the value. (The wheel
+# record's +11 / +2 at 0 in sp_case, a blank dial label from xb_vl.) Shadows, Highlights and the colour wheel row
+# keep them, and the rear dial still sets Balance.
+COLOR_WORDS, TINT_WORDS = '600,100,780,150', '660,452,780,492'
+SPLIT_BALANCE_NO_LABELS = (f'{OPEN_SPLIT} {LABEL_IS("Tint")} expect:ink:{COLOR_WORDS} expect:ink:{TINT_WORDS} info wait '
+                           f'{AXIS_IS(6)} {LABEL_IS("blank")} expect:noink:{COLOR_WORDS} expect:noink:{TINT_WORDS} main+1 wait '
+                           f'{STRIP_IS(0, 0, 0, 0, 1, 2)} {LABEL_IS("blank")} expect:noink:{COLOR_WORDS} expect:noink:{TINT_WORDS} '
+                           f'info wait {AXIS_IS(6)} {LABEL_IS("Tint")} expect:ink:{COLOR_WORDS} expect:ink:{TINT_WORDS} '
+                           f'up wait {LABEL_IS("Hue")} expect:ink:{COLOR_WORDS} expect:ink:{TINT_WORDS} poweroff')
+# v0.41-a2 / a3: over the H / S / L bar its INFO hint ("H/S/L [INFO]" as the camera's guides, mkhbar.hint_rows; HBAR_IS
+# compares the whole picture), left-aligned with the row pages' titles, in the picture's 50 new rows (400 x 114 at y 464, GUIDE_PLACE). The rows left and
+# right of the hint stay clear (a5: the Split toning bar's hint, wider, is checked by its own test).
+HINT_BOX, HINT_LEFT, HINT_RIGHT = '176,468,330,512', '120,466,158,508', '380,466,555,508'   # beside it: over the band (y 510);
+# #159 camera-titles-4: the word in the camera's title font, right-aligned to the key, reaches x 163 ("H/S/L")
+WHEEL_INFO_HINT = (f'{OPEN_WHEEL} {GUIDE_PLACE} {HBAR_IS(0, 0, 0, 0, 2)} expect:ink:{HINT_BOX} expect:noink:{HINT_LEFT} '
+                   f'expect:noink:{HINT_RIGHT} info wait expect:ink:{HINT_BOX} down wait up wait expect:ink:{HINT_BOX} poweroff')
+# v0.41-a4 / a5 (owner, a3 on the camera: "a title like the added to H/S/L wheel to the Split Tone"; then "it should
+# say split tone"): over the Split toning bar its own hint, "Split Tone [INFO]" (mkstwheel.HINT) in the same design and
+# place, on all three steps; STRIP_IS compares the whole picture (hint and bar) with mkstwheel.stream. The rows left
+# and right of it stay clear. Back on the colour wheel row, "H/S/L [INFO]" again.
+SPLIT_HINT_LEFT, SPLIT_HINT_RIGHT = '120,466,140,508', '400,466,555,508'   # clear of the band (y 510); #159: "Split Tone" from x 143
+SPLIT_INFO_HINT = (f'{OPEN_SPLIT} {GUIDE_PLACE} {STRIP_IS(0, 0, 0, 0, 0, 0)} expect:ink:{HINT_BOX} '
+                   f'expect:noink:{SPLIT_HINT_LEFT} expect:noink:{SPLIT_HINT_RIGHT} '
+                   f'info wait {STRIP_IS(0, 0, 0, 0, 0, 2)} expect:ink:{HINT_BOX} info wait {STRIP_IS(0, 0, 0, 0, 0, 1)} '
+                   f'expect:ink:{HINT_BOX} up wait {HBAR_IS(0, 0, 0, 0, 2)} expect:ink:{HINT_BOX} poweroff')
+# v0.41-a3 (owner on the camera: "we need to figure out how to get rid of that dial icon on balance"): the rear dial's
+# mark (MDESC, 36 x 24) holds our blank picture on the Balance step and the camera's everywhere else: Shadows,
+# Highlights, the colour wheel row, and after leaving Picture Mode from Balance with a half-press (ed_trig).
+MDESC, MSTOCK_P, MSTOCK_S = 0xa43682d4, 0xa4368164, 366
+MARK_BLANK = len(mklabels.encode11(bytes(36 * 24), 36, 24))
+MARK_IS = lambda stock: (f'expect:mem:{MDESC + 12:x}={U32(MSTOCK_S)}{U32(MSTOCK_P)}' if stock else
+                         f'expect:mem:{MDESC + 12:x}={U32(MARK_BLANK)}')
+MARK_BOX = '620,455,658,490'
+SPLIT_BALANCE_NO_MARK = (f'{OPEN_SPLIT} {MARK_IS(True)} expect:ink:{MARK_BOX} info wait {MARK_IS(False)} '
+                         f'expect:noink:{MARK_BOX} main+1 wait {MARK_IS(False)} expect:noink:{MARK_BOX} info wait {MARK_IS(True)} '
+                         f'expect:ink:{MARK_BOX} info wait info wait {MARK_IS(False)} up wait {MARK_IS(True)} expect:ink:{MARK_BOX} '
+                         f'down wait info wait {MARK_IS(False)} s1 wait wait {MARK_IS(True)} poweroff')
+# Picture Mode's rows from the top as hb_pu notes each one (hb_item) are PM_ROWS, in its order.
+PM_ORDER = ('s1 wait wait ok wait ok wait ' + ' '.join(f'down wait expect:mem:{{hb_item}}={U16(i)}'
+                                                       for i in list(PM_ROWS.values())[1:]) + ' poweroff')
+def newest_looks():
+    def key(d):
+        n, _, pre = d.name.lstrip('v').partition('-')
+        return [int(x) for x in n.split('.')], pre == '', pre
+    rel = max((d for d in (REPO / 'releases').iterdir() if d.name.startswith('v') and (d / 'LOOKS.BIN').exists()), key=key)
+    return rel / 'LOOKS.BIN'
+
+
+# A film that has tints as built (FILM 4 of the release's LOOKS.BIN: its record +53..+56) shows them on the row with
+# no '*'; a click on another colour changes the tint and the '*' comes.
+SPLIT_ROW_FILM = lambda looks: (
+    's1 wait wait ok wait ok wait' + ' right wait' * 7 + ' ' + PM_DOWN('Split toning') +
+    f' {AXIS_IS(5)} {TINTS_ARE(looks[32 + 64 * 3 + 53:32 + 64 * 3 + 57].hex())} expect:noink:{SPLIT_STAR} '
+    f'main+1 wait expect:ink:{SPLIT_STAR} poweroff')
 SDESC_STOCK_SIZE = 4471
 SDESC_IS = lambda width, size: f'expect:mem:{SDESC + 2:x}={U16(width)} expect:mem:{SDESC + 12:x}={U32(size)}'
-WHEEL_SAT_GUIDES = (f'{OPEN_WHEEL} expect:mem:{GDESC + 12:x}={U32(SATURATION_GUIDE)} {SDESC_IS(175, SAT_ALL_GUIDE)} '
-                    f'sub+1 wait expect:val:2197=255 {SDESC_IS(175, SAT_ALL_GUIDE)} sub-1 wait '
-                    f'info wait {SDESC_IS(175, SAT_ALL_GUIDE)} info wait {SDESC_IS(180, SDESC_STOCK_SIZE)} poweroff')
+WHEEL_SAT_GUIDES = (f'{OPEN_WHEEL} info wait {HBAR_IS(0, 0, 0, 0, 0)} {SDESC_IS(180, SDESC_STOCK_SIZE)} '
+                    f'sub+1 wait expect:val:2197=12 sub-1 wait info wait {SDESC_IS(180, SDESC_STOCK_SIZE)} poweroff')
 # On Hue, ed_get calls the label code (vl_s). Its caller gets a2 back as it was. v0.20..v0.30.3 handed back the call's
 # return address in a2: the call wrote it over ed_get's saved a2.
 WHEEL_READOUT_KEEPS_A2 = f'keep:{{ed_get}}:{{g_ret}}:a2 {OPEN_WHEEL} info wait info wait wait expect:kept poweroff'
 # The same on Shadows: tn_get calls the label code on its readout.
-TONE_READOUT_KEEPS_A2 = (f'keep:{{tn_get}}:{{t_ret}}:a2 {OPEN_WHEEL} info wait info wait info wait info wait wait '
+TONE_READOUT_KEEPS_A2 = (f'keep:{{tn_get}}:{{t_ret}}:a2 {OPEN_SPLIT} wait '
                          f'{LABEL_IS("Tint")} expect:kept poweroff')
-# The front dial puts all colors (cursor 255) between slices 1 and 12. On Saturation it stops there, as stock. On Hue
-# (as on Lum and Tint) it steps over: 1 -> 12 -> 1.
+# The front dial puts all colors (cursor 255) between slices 1 and 12. On every page, Saturation included, it steps
+# over: 1 -> 12 -> 1. There is no "Sat. All".
 CURSOR = 2197                     # COLOR 1's wheel cursor: slice 1..12, 255 = all colors
-WHEEL_DIAL_SKIPS_ALL = (f'{OPEN_WHEEL} sub+1 wait expect:val:{CURSOR}=255 sub-1 wait expect:val:{CURSOR}=1 '
-                        f'info wait info wait {LABEL_IS("Hue")} sub+1 wait expect:val:{CURSOR}=12 '
+WHEEL_DIAL_SKIPS_ALL = (f'{OPEN_WHEEL} {LABEL_IS("Hue")} sub+1 wait expect:val:{CURSOR}=12 sub-1 wait expect:val:{CURSOR}=1 '
+                        f'info wait {LABEL_IS("Sat")} sub+1 wait expect:val:{CURSOR}=12 '
                         f'sub-1 wait expect:val:{CURSOR}=1 poweroff')
-# Left on Hue, the half-press puts the wheel back on Saturation and the camera's "Vivid" back for the other screens.
-# The wheel opens again with Sat.
+# Left on Luminance, the half-press puts the wheel back on Saturation and the camera's "Vivid" back for the other
+# screens. The wheel opens again on Hue.
 # A rear dial click on Hue and on Shadows: the screen refresh writes only COLOR 1's cursor, with its own value. The
 # sector id's write before it re-checked 37 more settings (~375k of ~1.09M instructions a click). The screen follows
 # each click, and a click back gives the same frame as before (om-emu does not draw the wheel itself). The first click
 # on a page puts the '*' up, so the frames are compared from the second on.
 WHEEL_STEP_WRITE = (f'main+1 wait fhash:a mids:{{manager}} main+1 wait expect:mids:{CURSOR} fhash:b '
                     f'expect:fdiff:a:b main-1 wait fhash:c expect:fsame:a:c')
-WHEEL_STEP_WRITES_CURSOR = (f'{OPEN_WHEEL} info wait info wait {LABEL_IS("Hue")} {WHEEL_STEP_WRITE} '
-                            f'info wait info wait {LABEL_IS("Tint")} {WHEEL_STEP_WRITE} poweroff')
+WHEEL_STEP_WRITES_CURSOR = (f'{OPEN_WHEEL} {LABEL_IS("Hue")} {WHEEL_STEP_WRITE} '
+                            f'down wait {LABEL_IS("Tint")} {WHEEL_STEP_WRITE} poweroff')
 # The same on the Extras page (P + AXIS = 3). INFO does not reach it in this build (W_EXTRAS 0), so the test puts the
 # page byte there from Hue.
-EXTRAS_STEP_WRITES_CURSOR = (f'{OPEN_WHEEL} info wait info wait {LABEL_IS("Hue")} pokep:0x{{AXIS}}=03 wait '
+EXTRAS_STEP_WRITES_CURSOR = (f'{OPEN_WHEEL} {LABEL_IS("Hue")} pokep:0x{{AXIS}}=03 wait '
                              f'{WHEEL_STEP_WRITE} poweroff')
-# The Mix page (the second row in Picture Mode) and the RGB page (the third): a dial click's refresh writes only the
+# The Mix page and the RGB page: a dial click's refresh writes only the
 # H&S panel's mode (2191) with its own value. The H&S id's write before it (976 / 978 + 3k) re-checked 37 more
 # settings, ~355k of ~2.6M instructions a click. The picture follows each click, and a click back gives the frame
 # before it. The first click on a page puts the '*' up, so the frames are compared from the second on.
-OPEN_MIX = 's1 wait wait ok wait ok wait down wait'
+OPEN_MIX = f's1 wait wait ok wait ok wait {PM_DOWN("Color Mix")}'
+# CPU 1 draws the Color Mix page's wheel (hvbars.s hv_mx), which om-emu does not run. These check what CPU 0 hands it in
+# hv_mxs. That is 1 on the page, the chosen color, then each dot's x, y from the center, y up. The numbers are kept apart
+# from rgbpics.py's on purpose. A hue step is 7 degrees. The radius is 87 + 467 / 64 a strength step. Our own layer must
+# be clear over the wheel (luma 10, om-emu's dark menu).
+def MIX_DOTS(chosen, *mix):
+    """hv_mxs for the chosen color (0..2) and hue, strength of red, green, blue."""
+    out = [1, chosen]
+    for j, start in enumerate((30, 150, -90)):
+        a, r = math.radians(start + 7 * mix[2 * j]), 87 + (mix[2 * j + 1] * 467 >> 6)
+        out += [round(1024 * f(a)) * r >> 10 for f in (math.cos, math.sin)]
+    return f'expect:mem:{{hv_mxs}}={"".join((v & 0xffffffff).to_bytes(4, "little").hex() for v in out)}'
+MIX_DOTS_OFF = 'expect:mem:{hv_mxs}=00000000'
+MIX_DOTS_FOLLOW = (f'{OPEN_MIX} {MIX_DOTS(0, 0, 0, 0, 0, 0, 0)} sub-1 wait {MIX_DOTS(0, 1, 0, 0, 0, 0, 0)} '
+                   f'main+1 wait {MIX_DOTS(0, 1, 1, 0, 0, 0, 0)} info wait {MIX_DOTS(2, 1, 1, 0, 0, 0, 0)} '
+                   f'{"main-1 wait " * 7}{MIX_DOTS(2, 1, 1, 0, 0, 0, -7)} info wait {"sub+1 wait " * 7}'
+                   f'{MIX_DOTS(1, 1, 1, -7, 0, 0, -7)} info wait {MIX_DOTS(0, 1, 1, -7, 0, 0, -7)} poweroff')
+MIX_DOTS_LEAVE = (f'{OPEN_MIX} {MIX_DOTS(0, 0, 0, 0, 0, 0, 0)} up wait {MIX_DOTS_OFF} down wait {MIX_DOTS(0, 0, 0, 0, 0, 0, 0)} '
+                  f'down wait {MIX_DOTS_OFF} up wait menu wait {MIX_DOTS_OFF} poweroff')
+MIX_LAYER_CLEAR = f'{OPEN_MIX} {MIX_DOTS(0, 0, 0, 0, 0, 0, 0)} ' + ' '.join(f'expect:pxy:{x},{y},5,15' for x, y in (
+    (554, 160), (590, 300), (596, 300), (694, 185), (693, 410), (760, 350), (694, 300))) + ' poweroff'
+# menu-order ("Add a title label to the color mix page, like ... Channel Swap"): "Color Mix" over its guide
+MIX_TITLE = f'{OPEN_MIX} expect:ink:165,470,320,490 poweroff'   # #159 camera-titles-5: at the left
+# The Mix page's guide names its color too, under "Color Mix". INFO steps red, blue, green: clockwise round the wheel.
+MIX_GUIDE_COLOUR = (f'{OPEN_MIX} expect:pxy:250,535,240,255 info wait expect:pxy:210,537,240,255 '
+                    f'info wait expect:pxy:315,535,240,255 info wait expect:pxy:250,535,240,255 poweroff')
+# The header's middle holds the color's letter alone, on the line of the values beside it (their digits are rows 113..136).
+LETTER_ALONE = ('expect:ink:684,113,704,114 expect:ink:684,135,704,136 expect:noink:640,85,775,109 '
+                'expect:noink:640,141,775,146 expect:noink:708,85,775,146')
+MIX_LETTER = f'{OPEN_MIX} {LETTER_ALONE} info wait {LETTER_ALONE} main+1 wait sub+1 wait {LETTER_ALONE} poweroff'
+CURVES_LETTER = HS_ROW + f'expect:noink:640,85,775,146 {HS_TO_RGB} {LETTER_ALONE} poweroff'
 PANEL_MODE = 2191
 PANEL_STEP_WRITE = lambda dial: (f'{dial}+1 wait fhash:a mids:{{manager}} {dial}+1 wait expect:mids:{PANEL_MODE} '
                                  f'fhash:b expect:fdiff:a:b {dial}-1 wait fhash:c expect:fsame:a:c')
-MIX_STEP_WRITES_MODE = (f'{OPEN_MIX} {PANEL_STEP_WRITE("main")} {PANEL_STEP_WRITE("sub")} down wait '
+# v0.41-a6 (owner, a5 on the camera: "All the info icons look different. the text and icon need to all be the same";
+# option B): the Color Mix and RGB curves pages' "Color [INFO]" is drawn as the tone curve's "Sh/Hi [INFO]" (rgbpics.guide5):
+# its white key is 60 px, x 459..518 on screen as Sh/Hi's (a5's mkguides key was 62 px, white to x 520).
+COLOR_GUIDE_KEY = 'expect:noink:307,545,309,560 expect:ink:309,545,310,560'   # menu-order: "Red [INFO]", the key to x 309 (#159 camera-titles-6: 197 px left)
+COLOR_GUIDE_STYLE = f'{OPEN_MIX} {COLOR_GUIDE_KEY} {PM_MOVE("Color Mix", "Highlight & Shadow")} {HS_TO_RGB} {COLOR_GUIDE_KEY} poweroff'
+MIX_STEP_WRITES_MODE = (f'{OPEN_MIX} {PANEL_STEP_WRITE("main")} {PANEL_STEP_WRITE("sub")} {PM_MOVE("Color Mix", "Highlight & Shadow")} {HS_TO_RGB} '
                         f'{PANEL_STEP_WRITE("main")} poweroff')
 VIVID_SIZE = 1660                 # the camera's own dial label picture
-WHEEL_RESET_LABEL = (f'{OPEN_WHEEL} info wait info wait {LABEL_IS("Hue")} menu wait menu wait s1 wait wait '
-                     f'expect:mem:{VDESC + 12:x}={U32(VIVID_SIZE)} {OPEN_WHEEL} {LABEL_IS("Sat")} poweroff')
+WHEEL_RESET_LABEL = (f'{OPEN_WHEEL} info wait info wait {LABEL_IS("Lum")} menu wait menu wait s1 wait wait '
+                     f'expect:mem:{VDESC + 12:x}={U32(VIVID_SIZE)} {OPEN_WHEEL} {LABEL_IS("Hue")} poweroff')
 # Picture Mode closes after 30 s idle (#75, stock 8 s), counted again from each key or dial turn. The super control
 # panel and the white balance screen keep 8 s. A dial turn every 12 s keeps the wheel open for 48 s.
 WAITS = lambda n: 'wait ' * n     # a wait, a dial or an expect token runs 1.2 s, a key 1.35 s
-# These tests count the idle time in tokens, so they take the driver's fixed wait after every token (SETTLE=0).
-FIXED_WAIT = (('SETTLE', '0'),)
 PICTURE_MODE, SHOOTING = 'expect:gui:ID_ST_DIRECT_PICTUREMODE_ART', 'expect:gui:ID_ST_CA_REQ_DISP'
 PANEL, WHITE_BALANCE = 'expect:gui:ID_ST_MENU_DTL_SCP', 'expect:gui:ID_ST_DIRECT_WB'
 OPEN_PICTURE_MODE, OPEN_WHITE_BALANCE = 's1 wait wait ok wait ok wait', 's1 wait wait ok wait right wait ok wait'
@@ -374,6 +899,8 @@ PICTURE_MODE_IDLE_30S = (f'{OPEN_PICTURE_MODE} {WAITS(12)}{PICTURE_MODE} down {W
 PANEL_IDLE_8S = f's1 wait wait ok {PANEL} {WAITS(8)}{SHOOTING} poweroff'
 WHEEL_DIAL_KEEPS_OPEN = lambda dial: f'{OPEN_WHEEL} ' + f'{dial}+1 {WAITS(9)}' * 4 + f'{PICTURE_MODE} poweroff'
 PICTURE_MODE_KEEPS_OPEN = lambda token: f'{OPEN_PICTURE_MODE} {token} {WAITS(9)}{PICTURE_MODE} poweroff'
+# These tests count the idle time in tokens, so they take the driver's fixed wait after every token (SETTLE=0).
+FIXED_WAIT = (('SETTLE', '0'),)
 WHITE_BALANCE_IDLE_8S = f'{OPEN_WHITE_BALANCE} {WHITE_BALANCE} down {WAITS(9)}{SHOOTING} poweroff'
 # A touch re-arms the screen's idle time through shared code (0x612a8db3, our s_tch). In Picture Mode a tap on the
 # COLOR 2 tab gives 30 s. A tap on the super control panel goes through the same code and keeps its 8 s.
@@ -394,14 +921,15 @@ COLOR_1 = 0
 FILM_WRITES = f'wcount:{{manager}}:{{pf_ids}}:{COLOR_1} right wait expect:wcount'
 FILM_SWITCH_WRITES = ('wait wait s1 wait wait ok wait ok wait ' + 'right wait ' * 3 +
                       ' '.join([FILM_WRITES] * 3) + ' menu wait wait s1 wait wait poweroff')
-FILM_3_LINE = r'^Picture mode: COLOR 1, FILM 3\b'
-NO_STAR_LINE = r'^Films with changes \(a \* in the camera\): none$'
+FILM_3_LINE = r'^picture: name="COLOR 1, FILM 3\b'
+NO_STAR_LINE = r'^films-changed: films="none"$'
 
 # fwver 1 (2026-11-18): our line on the camera's Firmware Version page (MENU > wrench tab 6 > Firmware Version > OK;
 # firmware/src/fwver.s). fv_back is the page build's end (its ret), reached only through fv_add; there (20,sp) is the
 # block the page shows: +0 the line count, +4 + 124 k line k's label record ({u16 4, .., u16 string id}), +520 + 10 k
 # line k's value text. om-emu's body version is 0.0 and it has no lens: FV_LENS takes the build's Lens branch.
 FV_WALK = 'menu wait left wait up wait up wait' + ' right wait' * 6 + ' down wait' * 5
+FV_MENU_ROWS = '0,270,899,599'                   # the menu page below its clock row, which runs
 FV_AT = 'atmem:{fv_back}:sp+14*'
 FV_LENS = 'poke:6120b22b=ca'                     # beq 0x6120b230 -> bra: "Lens : 0.0" as line 1
 ST_FWV = 0x7f64                                  # "Caduceus" (editor.s ST_FWV)
@@ -427,7 +955,8 @@ def fv_not_run(hits):
 @dataclass
 class Boot:
     tokens: str
-    expect: list = field(default_factory=list)     # regexes, each must match a debug log line
+    expect: list = field(default_factory=list)     # regexes, each must match a debug log line (with \n: lines in a row)
+    lines: object = None                           # lines -> errors, on the whole debug log
     reject: list = field(default_factory=list)     # regexes no debug log line may match
     mode_dial: int = MODE_DIAL_P
     photo_switch: int = PHOTO_SWITCH_PHOTO    # None leaves PSET0 unset: the movie switch
@@ -435,9 +964,39 @@ class Boot:
     card: dict = field(default_factory=dict)   # OM3MOD file name -> a FIXTURES key put on the card before this boot,
                                                # or None to remove the file
     watch: tuple = ()                              # build symbols: each time the code reaches one is a hit
+    regs: bool = False                             # each hit also carries its step's token and d0
     hits: object = None                            # fn([(symbol, path at a0)] in run order) -> errors
     tids: bool = False                             # hits get (symbol, path at a0, task id, the HLS_EVENT task's id)
     env: tuple = ()                                # (name, value) pairs added to the driver's environment
+    saved: tuple = ()                              # (offset, hex bytes) the camera's saved store M must hold after
+                                                   # this boot (om-emu's S-NVRAM file, written at power-off)
+    keep_log: bool = False                         # CADLOG.TXT stays on the card for the next boot (#202)
+    prev: object = None                            # what CADPREV.TXT must hold after this boot: a boot's number (that
+                                                   # boot's CADLOG.TXT), a FIXTURES key (padded with spaces), or
+                                                   # False (no such file). None: not checked
+    photo: object = None                           # fn(size, ImageDescription, UserComment) -> errors, on the Exif of
+                                                   # the boot's first photo
+
+
+def photo_on_film_2(size, description, comment):
+    found = [] if description.startswith('FILM 2 ') else [f'ImageDescription {description!r}, not FILM 2']
+    return found + ([] if re.fullmatch(r'om3\.2\.[A-Za-z0-9_-]{64}', comment) else [f'UserComment {comment!r}, not an om3.2 code'])
+
+
+def photo_at_xpan(size, description, comment):
+    return [] if size == XPAN_SIZE else [f'size {size}, not {XPAN_SIZE}']
+
+
+XPAN_SIZE = (5184, 1920)
+PLAY_MODE_BOX = '126,455,226,500'   # playback's detailed info: the photo's picture mode
+
+LEVER_POS2 = (('LEVER0', '2'),)   # the driver starts the Fn lever at position 2
+
+
+def LeverBoot(*args, env=(), **kw):
+    """A Boot with the Fn lever at position 2 at the start (#31's tests)."""
+    return Boot(*args, env=LEVER_POS2 + tuple(env), **kw)
+
 
 EDITS_MAGIC, EDITS_LEN = 0x54334d4f, 16 + 24 * 68    # TWMAGIC, TW_LEN in firmware/src/editor.s
 
@@ -489,17 +1048,61 @@ FILMS_WB = {0: ('cwb', 3200, 3, -2), 1: ('shade', None, 0, 4), 2: ('auto', None,
 FILMS_WB_NEW = {**FILMS_WB, 0: ('cwb', 5000, -3, 1)}
 
 
+CK_G_4CW = 0x80 | 3 << 5 | 2 << 3 | 4    # card grain: a film's G, Film Grain 4, Coarse, Halation Radius Wide
+
+
+def crc_fix(rest):
+    """A CURVES.BIN's bytes 12.. -> bytes 8.. with their CRC-32 (bytes 8..11) made again."""
+    return struct.pack('<I', zlib.crc32(rest)) + rest
+
+
 # v0.30 test 9: CURVES.BIN (each film's built-in curves and mix, docs/FORMATS.md), made from the newest release's
 # LOOKS.BIN. Film 1 (COLOR 1, look 2: PICK_FILM_2) gets values; B changes them; BAD has a wrong CRC.
 FIXTURES = {
+    'LOG_SHORT': lambda looks, names: b'Caduceus for OM-3 debug log\r\nan older, shorter log\r\n' * 100,   # #202
+    'DEBUG_ON': lambda looks, names: DEBUG_TXT.read_bytes(),         # the debug log switched on again
     'CURVES_A': lambda looks, names: mkcurves.build(looks, {names[1]: {'r': [1, 0, 0, 0, -1], 'mix': [1, 2, 0, 0, 0, 0]}}),
     'CURVES_B': lambda looks, names: mkcurves.build(looks, {names[1]: {'g': [0, 2, 0, 0, 0], 'mix': [0, 0, 0, 0, -1, 3]}}),
+    # film '*': FILM 1 with built-in curves, a mix and grain (made-up values)
+    'CURVES_F1': lambda looks, names: mkcurves.build(looks, {names[0]: {'r': [0, 1, 3, 0, -1], 'g': [-1, 0, 2, 0, -2],
+                                                                   'b': [-2, 1, 3, 0, -2], 'mix': [-1, -2, 3, 0, -2, 0],
+                                                                   'grain': 0x89}}),
     'CURVES_BAD': lambda looks, names: (lambda b: b[:40] + bytes([b[40] ^ 1]) + b[41:])(FIXTURES['CURVES_A'](looks, names)),
+    # #125: a valid file made for other films (each LOOKS record's last byte changed before its check): matches none
+    'CURVES_NONE': lambda looks, names: mkcurves.build(
+        bytes(b ^ 1 if 32 <= i < 1312 and (i - 32) % 64 == 63 else b for i, b in enumerate(looks)),
+        {names[1]: {'g': [0, -3, 0, 0, 0], 'mix': [0, 0, -2, 0, 0, 0]}}),
+    # #125: a pair's CURVES.BIN for the set LOOKS_WB (films 1-4 new records): matches all 20 only after the new films
+    'CURVES_WB': lambda looks, names: mkcurves.build(FIXTURES['LOOKS_WB'](looks, names),
+                                                     {names[1]: {'b': [0, 0, 2, 0, 0], 'mix': [0, 0, 0, 1, 0, 0]}}),
+    # card grain (CURVES.BIN v2), for LOOKS_GRAIN (FILM 2 with Grain High): FILM 2 as CURVES_A with its G: Film Grain 4,
+    # Grain Size Coarse, Halation Radius Wide (0x80 | 3 << 5 | 2 << 3 | 4); A the same without G (v1); BAD a G without
+    # bit 7; V1 the same G in a version-1 file (outside the CRC: only the version word changed)
+    'LOOKS_GRAIN': lambda looks, names: (lambda b: b[:8] + crc_fix(b[12:32 + 64 + 51] + b'\x03' + b[32 + 64 + 52:]))(looks),
+    'CURVES_GRAIN': lambda looks, names: mkcurves.build(FIXTURES['LOOKS_GRAIN'](looks, names), {
+        names[1]: {'r': [1, 0, 0, 0, -1], 'mix': [1, 2, 0, 0, 0, 0], 'grain': CK_G_4CW}}),
+    'CURVES_GRAIN_A': lambda looks, names: mkcurves.build(FIXTURES['LOOKS_GRAIN'](looks, names), {
+        names[1]: {'r': [1, 0, 0, 0, -1], 'mix': [1, 2, 0, 0, 0, 0]}}),
+    'CURVES_GRAIN_BAD': lambda looks, names: (lambda b: b[:8] + crc_fix(b[12:70] + bytes([0x04]) + b[71:]))(
+        FIXTURES['CURVES_GRAIN'](looks, names)),
+    'CURVES_GRAIN_V1': lambda looks, names: (lambda b: b[:4] + b'\x01' + b[5:])(FIXTURES['CURVES_GRAIN'](looks, names)),
+    # Channel Swap: CURVES_GRAIN with FILM 2's Channel Swap (entry byte 19) R-G; the BAD ones are below
+    'CURVES_SWAP': lambda looks, names: (lambda b: b[:8] + crc_fix(b[12:71] + bytes([1]) + b[72:]))(FIXTURES['CURVES_GRAIN'](looks, names)),
+    # black and white: 6 + the filter 0..8, | (level XOR 2) << 4. 9 = Red at the level +2 (also before the levels), 0x1c =
+    # Magenta +3; BAD: 15 (filter 9), 0x13 (a swap with a level), 0x46 (past level 3)
+    **{n: lambda looks, names, v=v: (lambda b: b[:8] + crc_fix(b[12:71] + bytes([v]) + b[72:]))(FIXTURES['CURVES_GRAIN'](looks, names))
+       for n, v in (('CURVES_SWAP_BAD', 15), ('CURVES_SWAP_BAD_2', 0x13), ('CURVES_SWAP_BAD_3', 0x46), ('CURVES_SWAP_BW', 9),
+                    ('CURVES_SWAP_BW_LEVEL', 0x1c))},
     'BUNDLES_HUE': lambda looks, names: fwbuild.make_file({0: {'hue': [3] + [0] * 11, 'light': [0] * 12}}),
     'EDITS_EMPTY': lambda looks, names: edits_file(),
     # #86: set B, every film another (the 20 records in reverse order, names "B ..."); set ONE, only films 19 and 20
     # changed (their records swapped, names kept)
     'LOOKS_B': lambda looks, names: other_set(looks, names, range(19, -1, -1), 'B '),
+    # FILMS.BIN, the films' card files as parts (card/mkfilms.py)
+    'FILMS_B': lambda looks, names: mkfilms.build({'LOOKS.BIN': FIXTURES['LOOKS_B'](looks, names)}),
+    'FILMS_SAME': lambda looks, names: mkfilms.build({'LOOKS.BIN': looks}),
+    'FILMS_CURVES_A': lambda looks, names: mkfilms.build({'LOOKS.BIN': looks, 'CURVES.BIN': FIXTURES['CURVES_A'](looks, names)}),
+    'FILMS_NOT': lambda looks, names: b'OMFX' + mkfilms.build({'CURVES.BIN': FIXTURES['CURVES_A'](looks, names)})[4:],
     'LOOKS_ONE': lambda looks, names: other_set(looks, names, [*range(18), 19, 18]),
     'LOOKS_WB': lambda looks, names: film_wb_set(looks, FILMS_WB),
     'LOOKS_WB_NEW': lambda looks, names: film_wb_set(looks, FILMS_WB_NEW),
@@ -508,18 +1111,28 @@ FIXTURES = {
 # leave the super control panel's cursor on its Picture Mode cell.
 PICK_FILM_1 = 'ok wait ok wait right wait right wait right wait right wait ok wait wait'
 PICK_NEXT_FILM, PICK_FILM_BEFORE = 'ok wait ok wait right wait ok wait wait', 'ok wait ok wait left wait ok wait wait'
+# Film '*' (owner, camera, v0.41.1: FILM 1 showed "FILM 1*" in the Picture Mode list while FILM 2 was on, and no '*' once
+# picked): a film whose colour mix was changed and changed back (the mix no longer follows the film's built-in, its
+# values the same) is unchanged. fl_fch's check of its saved changes ran after cv_jset, whose ck_cmp moves a1, and
+# compared bytes elsewhere with the film's record. FILM 1 on COLOR 1, a Mix click and back, then FILM 2: the list's
+# FILM 1 cell has no '*' (the star sits right of "FILM", x 364..378 at the top of the cell). FILM 1 gets built-in
+# curves, a mix and grain (CURVES_F1): with none the bytes compared happened to match.
+FILM1_STAR_BOX = '364,520,378,530'
+MIX_BACK_NO_STAR = [f's1 wait wait {PICK_FILM_1} s1 wait wait poweroff',
+                    f'{OPEN_MIX} main+1 wait main-1 wait menu wait menu wait wait s1 wait wait poweroff',
+                    f's1 wait wait {PICK_NEXT_FILM} s1 wait wait ok wait ok wait expect:noink:{FILM1_STAR_BOX} poweroff']
 # The camera's own WB fine-tune, from the shooting screen: the panel's WB cell (right of Picture Mode), its WB± row
 # (the third), OK, A-B one step towards A, OK (back to shooting). The panel's cursor stays on the WB cell: back with
 # PANEL_TO_PICTURE_MODE (the panel, left, OK: the Picture Mode list).
 WB_SCREEN_A_PLUS_1 = 'ok wait right wait ok wait down wait down wait ok wait right wait ok wait wait'
 PANEL_TO_PICTURE_MODE = 'ok wait left wait ok wait'
-# Picture Mode's WB Compensation row (the sixth), OK: the camera's fine-tune screen for the look; A-B one step to A
-WB_ROW_A_PLUS_1 = 'down wait ' * 5 + 'ok wait right wait'
+# Picture Mode's WB Compensation row, OK: the camera's fine-tune screen for the look; A-B one step to A
+WB_ROW_A_PLUS_1 = f'{PM_DOWN("WB Compensation")} ok wait right wait'
 # Stills fine-tune ids (table 0x615d1944: A-B id, G-M = + 13): Custom WB, Shade, Auto, Sunny; movie Auto and Custom WB
 CWB_AB, CWB_GM, SHADE_AB, SHADE_GM, AUTO_AB, SUNNY_AB, SUNNY_GM = 1592, 1605, 1587, 1600, 1580, 1584, 1597
 MOVIE_AUTO_AB, MOVIE_CWB_AB = 1606, 1618
 SLOT1_AB, SLOT1_GM = 58, 59                      # COLOR 1's slot +26 (A-B) / +27 (G-M) at P + 32 + 26, for expect:p:
-WB_LINE = lambda wb: rf'^White balance: {wb} \['
+WB_LINE = lambda wb: rf'^white-balance: mode="{wb}" '
 # #99: the Creative Dial (cdial:N, om-emu's positions: 1 COLOR, 2 the camera's standard picture modes, family 898).
 # On the standard modes, the camera's own Auto WB compensation one step to A (the panel's cursor on Picture Mode); then
 # COLOR, whose Picture Mode page opens at the turn: FILM 3 (Auto, B5 in LOOKS_WB) six films on from COLOR 1.
@@ -527,15 +1140,48 @@ TO_STANDARD, TO_COLOR = 'cdial:2 wait wait', 'cdial:1 wait wait'
 HP = 's1 wait wait'
 STANDARD_OWN_A1 = f's1 wait wait {TO_STANDARD} {HP} {WB_SCREEN_A_PLUS_1} expect:val:{AUTO_AB}=1'
 PAGE_TO_FILM_3 = 'right wait ' * 6 + 'ok wait wait'
+# #208: where a '*' is drawn: the WB menu's first seven modes (Auto, Sunny, Shade, Cloudy, Incandescent, Fluorescent,
+# Underwater) and its WB row on the left, the super control panel's WB cell (WB Auto), the shooting screen's WB Auto.
+WB_LIST_STARS = ('136,518,156,536', '246,518,266,526', '358,518,378,536', '470,518,490,530', '582,518,602,530',
+                 '698,518,718,536', '816,518,836,530')
+WB_ROW_STAR, WB_PANEL_STAR = '78,84,96,100', '398,326,414,340'
+WB_LIVE_STAR = '884,424,897,431'
+NO_INK = lambda *boxes: ' '.join(f'expect:noink:{b}' for b in boxes)
+INK = lambda *boxes: ' '.join(f'expect:ink:{b}' for b in boxes)
+WB_MENU_NO_STAR = NO_INK(WB_ROW_STAR, *WB_LIST_STARS)
+WB_MENU_AUTO_STAR = f'{INK(WB_ROW_STAR, WB_LIST_STARS[0])} {NO_INK(*WB_LIST_STARS[1:])}'
+# From the shooting screen: the panel, its WB cell, the WB menu (the panel's cursor on Picture Mode, or on WB already);
+# in the menu, the WB+- row's one step to A / B / G, OK back to the shooting screen.
+PANEL, TO_WB_MENU, WB_MENU_AGAIN = 'ok wait', 'right wait ok wait wait', 'ok wait wait'
+STEP_A, STEP_B = (f'down wait down wait ok wait {d} wait ok wait wait' for d in ('right', 'left'))
+SHADE_STEP_G = 'down wait ok wait up wait ok wait wait'    # Shade has no row between WB and WB+-
+PICK_FILM_3 = f'{PICK_FILM_1} {PICK_NEXT_FILM} {PICK_NEXT_FILM}'
 # Shooting menu 1 > Custom Mode > C1 > Assign > Set, from the shooting screen (as BOOT1_ASSIGN_C1), and the camera's
 # own WB screen again with the panel's cursor still on the WB cell.
 ASSIGN_C1 = 'menu wait' + ' right wait' * 7 + ' ok wait ok wait down wait ok wait ok wait menu wait menu wait menu wait wait'
 WB_SCREEN_AGAIN_A_PLUS_1 = 'ok wait ok wait down wait down wait ok wait right wait ok wait wait'
-# From the shooting screen: the RGB row (the third in Picture Mode), the rear dial once on Red's first point, out.
-OPEN_RGB = 'ok wait ok wait down wait down wait'
-# borders: Picture Mode's Border row, the 19th (pm_list: after Film Grain and Grain Size, better grain g2, and Halation
-# Radius); COLOR 1's slot +50 is P + 82
-OPEN_BORDER = 'ok wait ok wait' + ' down wait' * 18
+# #173: a custom mode saved before Caduceus (Assign made before any films are in, so no films of ours: the camera's own
+# Assign, as on stock firmware) keeps its own COLOR values: COLOR 1's saturation (made-up values) written into the
+# camera's settings store before the Assign (ASSIGN_C1 before the first half-press; the store's words at 0x629535a4,
+# the live copy's halves at 0x629599a2, om-emu). Then FILM 1 on COLOR 1 in P, and a power-on into C1 the camera's way: on the camera the first look comes
+# while the mode's code still reads 0 (the dial decides), before the camera recalls C1's own settings (k4, #54). om-emu
+# reports the code at once, so the pokes stand for that state (code 0, dial on C1, a first look due), then the real
+# turn recalls C1's saturation over FILM 1. Without the fix the look at the real code saw the same group and set and
+# put nothing back: COLOR 1 kept C1's red saturation +2 under FILM 1 (Portra 400: -1), so the film showed a '*'.
+C1_OWN_SAT = struct.pack('<12i', 2, 1, 0, -1, -2, -3, 2, 1, 0, -1, -2, -3)
+C1_STOCK_ASSIGN = (f'wait wait wait poke:629535a4={C1_OWN_SAT.hex()} '
+                   f'poke:629599a2={struct.pack("<12h", *struct.unpack("<12i", C1_OWN_SAT)).hex()} {ASSIGN_C1} ')
+POWER_ON_IN_C1_CAMERA_ORDER = (f'poke:{{rc_in}}+18*=00 poke:{UI_MODE_DIAL:x}={MODE_DIAL_C1:02x} poke:{{cm_init}}=00 '
+                               f'poke:{{rc_pend}}=01 wait wait wait mode:{MODE_DIAL_C1} wait wait wait s1 wait wait')
+# #174: the same kind of C1 saved with WB Sunny (setting 1578 = 6, its store word at 0x62953fcc, om-emu; P back on
+# Auto), FILM 1 (WB Auto as built) on COLOR 1 in P, a turn to C1: the camera recalls C1's WB, and the film gets its
+# own back (Auto). Before: the film ran with Sunny, and the next pick away saved Sunny into FILM 1 (a '*' on it).
+WB_STORE = '62953fcc'
+C1_STOCK_ASSIGN_SUNNY = f'wait wait wait poke:{WB_STORE}=06000000 {ASSIGN_C1} poke:{WB_STORE}=00000000 '
+# From the shooting screen: the RGB row, the rear dial once on Red's first point, out.
+OPEN_RGB = f'ok wait ok wait {PM_DOWN("Highlight & Shadow")} {HS_TO_RGB}'
+# borders: Picture Mode's Border row; COLOR 1's slot +50 is P + 82
+OPEN_BORDER = f'ok wait ok wait {PM_DOWN("Border")}'
 # border preview (2026-11-17): with a Border on the look, the shooting screen's grid shows the border's inner edge as
 # a frame line. Rear screen 900 x 600, 4:3: the picture x 50..850, y 0..599; Border 3 is 26 px in (bd_run's width), so
 # the left line is on x 75..76 and the top one on y 25..26. Each line is checked against a point beside it on om-emu's
@@ -559,46 +1205,236 @@ SI_HIDE_METER = ('menu wait left wait left wait down wait ok wait down wait righ
                  ' ok wait menu wait menu wait menu wait')
 SI_METER_ON, SI_METER_OFF = 'expect:pxdiff:522,575,300,450', 'expect:pxsame:522,575,300,450'
 SI_EV_ON = 'expect:pxdiff:623,566,300,450'
+# rt1 (owner, 2026-11-25): Remaining Files split in two rows. Information 1's 20th row (Remaining Files, bit 12) now
+# hides only the shots left, "803" ((247, 7) on its 8); the 21st (Remaining Movie Time, bit 17) only the movie time
+# left beside it, "[10:45]" ((350, 18) on its bracket).
+SI_INFO1 = 'menu wait left wait left wait down wait ok wait down wait right wait'
+SI_OUT = ' ok wait menu wait menu wait menu wait'
+SI_HIDE_FILES = SI_INFO1 + ' down wait' * 19 + SI_OUT
+SI_HIDE_MOVIE_TIME = SI_INFO1 + ' down wait' * 20 + SI_OUT
+SI_SHOTS_ON, SI_SHOTS_OFF = 'expect:pxdiff:247,7,300,450', 'expect:pxsame:247,7,300,450'
+SI_TIME_ON, SI_TIME_OFF = 'expect:pxdiff:350,18,300,450', 'expect:pxsame:350,18,300,450'
 BORDER_TO_0 = f'{OPEN_BORDER}' + ' left wait' * 3 + ' expect:p:82=00 menu wait wait s1 wait wait'
 BORDER_TO_M3 = f'{OPEN_BORDER}' + ' left wait' * 3 + ' expect:p:82=fd menu wait wait s1 wait wait'   # black -3
 BORDER_FROM_M3 = f'{OPEN_BORDER}' + ' right wait' * 3 + ' expect:p:82=00 menu wait wait s1 wait wait'
-# gentler Shading: Picture Mode's Shading row (the camera's own, item 5399), the 13th (pm_list); setting 912 = COLOR 1's
-OPEN_SHADING = 'ok wait ok wait' + ' down wait' * 12
-SHADING_TO_M3 = f'{OPEN_SHADING}' + ' left wait' * 3 + ' expect:val:912=-3 menu wait wait s1 wait wait'
+# #127 band on om-emu's flat Y 11 live view (rear screen, 4:3: the picture x 50..850, the band inside it).
+BAND_WHITE = 'expect:pxy:60,300,200,255'
+BAND_BLACK = 'expect:pxy:60,300,0,5'
+BAND_OUTLINE = 'expect:pxy:51,300,90,115 expect:pxy:60,300,0,5'
+# #207: the band's left, top and right strips at Border 3, dark on a screen without the band
+BAND_AREA_DARK = 'expect:pxy:60,300,0,60 expect:pxy:300,12,0,60 expect:pxy:835,300,0,60'
+# The |o| button's own function: the rear screen from live view to the super control panel, and back.
+REAR_PANEL_ON = 'lvkey wait wait expect:gui:ID_ST_CA_REQ_DISP'
+REAR_PANEL_OFF = 'lvkey wait wait'
+TAP_WIFI = 'tap:108:20 wait wait expect:gui:ID_ST_INTERNAL_WIFI_FROM_REC'
+# The Device Connection page of a camera already set up for a phone. om-emu has no Wi-Fi chip to ask for it, so stock code
+# is patched: the icon opens GUI page 159, and its panel 447 opens at live view's own state 0x0108, as on the camera.
+DEVICE_CONNECTION_PAGE = ('poke:6128074b=ca05 poke:6128079f=ca25 poke:612807dd=2c9f00 '   # the page picked: always 159
+                          'poke:6120ff21=2c0108fc836458ce622cbf018501cbcb')                # state 0x0108, then panel 447
+TAP_DEVICE_CONNECTION = f'{DEVICE_CONNECTION_PAGE} tap:108:20 wait wait wait expect:mem:6037e8cc=bf01 expect:mem:62ce5864=0108'
+BAND_NO_INNER = 'expect:pxy:74,300,0,5 expect:pxy:300,24,0,5'  # just inside the shipped line (x 76, y 26)
+BAND_OFF = 'expect:pxsame:60,300,300,300'
+BAND_NO_THIN_LINE = 'expect:pxy:75,300,250,255 expect:pxy:76,300,0,15 expect:pxy:300,25,250,255 expect:pxy:300,26,0,15'
+BAND_OFF_VIDEO = 'expect:pxsame:10,250,40,250'
+EVF_OSD_PLANC = 0x9bb8862c   # the VSC's channel 1 (viewfinder) OSD1..3 PLANC: om-emu's E147 VSC + 0x8000 + 0x62c
+BAND_GLYPHS = 'px:522,579,145,576 expect:pxy:522,579,200,230 expect:pxy:145,576,0,5'
+# On the page the right band is in view: Border 3 covers x 824..849, 4 x 816..849 (y 300).
+PAGE_BAND_3 = 'expect:pxy:835,300,200,255'
+PAGE_BAND_4 = 'expect:pxy:820,300,200,255'
+PAGE_BAND_TOP = 'expect:pxy:835,60,200,255'
+PAGE_NOT_4 = 'expect:pxsame:820,300,300,300'
+PAGE_BLACK_3 = 'expect:pxy:835,300,0,5 expect:pxy:849,300,90,115 expect:pxy:825,300,0,5'
+PAGE_OFF = 'expect:pxsame:835,300,300,300'
+# The slider's end pictures (y 554..583) are the Border icon: a black frame in a gray ring at '-' (x 58), a white
+# frame at '+' (x 810), gray sky inside. Shading's own '-' box has a white center and its '+' box a gray one.
+SWATCH_MINUS = 'expect:pxy:58,568,0,5 expect:pxy:56,568,100,130 expect:pxy:70,564,140,155'
+SWATCH_PLUS = 'expect:pxy:810,568,240,255 expect:pxy:820,564,140,155'
+# a stock slider (Sharpness): the bar's ground (Y 29) where the swatches go
+NO_SWATCH = 'expect:pxy:58,568,20,40 expect:pxy:810,568,20,40'
+# the camera's own Shading row; setting 912 = COLOR 1's
+OPEN_SHADING = f'ok wait ok wait {PM_DOWN("Shading")}'
+OPEN_CORRECTIONS = f'ok wait ok wait {PM_DOWN("Corrections")}'
 # border-dial-direction (2026-11-18): a dial click on the Border row steps it the way it steps the camera's own
-# Contrast row (the 9th, COLOR 1's setting 908). From Contrast nine rows down to Border.
+# Contrast row (COLOR 1's setting 908).
 CONTRAST_COLOR_1 = 908
 # #86: FILM 2 picked on COLOR 1, then its Contrast (the camera's own row) one step up, saved at the half-press. Set ONE
 # leaves FILM 2 as it is, so the change and its '*' stay.
-CONTRAST_ON_FILM_2 = (f's1 wait wait {PICK_FILM_2} s1 wait wait ok wait ok wait' + ' down wait' * 8 +
+CONTRAST_ON_FILM_2 = (f's1 wait wait {PICK_FILM_2} s1 wait wait ok wait ok wait ' + PM_DOWN('Contrast') +
                       ' main+1 wait menu wait wait s1 wait wait poweroff')
-FILM_2_CHANGED = r'^Films with changes \(a \* in the camera\): 2$'
-DIAL_AS_CONTRAST = (f's1 wait wait ok wait ok wait' + ' down wait' * 8 +
+FILM_2_CHANGED = r'^films-changed: films="2"$'
+DIAL_AS_CONTRAST = (f's1 wait wait ok wait ok wait ' + PM_DOWN('Contrast') +
                     f' main+1 wait expect:val:{CONTRAST_COLOR_1}=1 sub+1 wait sub+1 wait expect:val:{CONTRAST_COLOR_1}=-1' +
-                    ' down wait' * 10 + ' right wait right wait expect:p:82=02 main+1 wait expect:p:82=03'
+                    ' ' + PM_MOVE('Contrast', 'Border') + ' right wait right wait expect:p:82=02 main+1 wait expect:p:82=03'
                     ' sub+1 wait sub+1 wait expect:p:82=01 menu wait wait s1 wait wait poweroff')
 # dial direction (2026-11-18): the same for Glow, Halation, Split Tone Balance and Film Grain. Contrast first, then
-# the row (moves from Contrast, the 9th row): right twice, the rear dial once (+1), the front dial twice (-2). The
-# values: COLOR 1's slot byte (P + 32 + slot) after each step. Glow keeps Glow as -1..-5 (the screen shows +1..+5).
+# the row (moves from Contrast): right twice, the rear dial once (+1), the front dial twice (-2). The
+# values: COLOR 1's slot byte (P + 32 + slot) after each step. Glow / Clarity's is the value shown.
 # Film Grain's byte is its level (strength 2, 3, 1 -> 1, 2, 1), so its strength is also checked in the debug log.
-CONTRAST_CLICKS = (f's1 wait wait ok wait ok wait' + ' down wait' * 8 + f' main+1 wait expect:val:{CONTRAST_COLOR_1}=1'
+CONTRAST_CLICKS = (f's1 wait wait ok wait ok wait ' + PM_DOWN('Contrast') + f' main+1 wait expect:val:{CONTRAST_COLOR_1}=1'
                    f' sub+1 wait sub+1 wait expect:val:{CONTRAST_COLOR_1}=-1')
 BAR_DIAL = lambda moves, off, two, three, one: (
     f'{CONTRAST_CLICKS} {moves} right wait right wait expect:p:{off}={two} main+1 wait expect:p:{off}={three}'
     f' sub+1 wait sub+1 wait expect:p:{off}={one} menu wait wait s1 wait wait poweroff')
-GLOW_DIAL = BAR_DIAL('down wait ' * 5, 81, 'fe', 'fd', 'ff')
-HALATION_DIAL = BAR_DIAL('down wait ' * 6, 62, '02', '03', '01')
-BALANCE_DIAL = BAR_DIAL('up wait ' * 4, 65, '02', '03', '01')
-GRAIN_DIAL = BAR_DIAL('down wait ' * 8, 85, '01', '02', '01')   # Halation Radius: one row more (under Halation)
-GRAIN_1_MEDIUM = '^Film Grain on COLOR 1-4: 1 Medium, Off, Off, Off$'
-# better grain g2: the Film Grain strength row, the 17th (Grain Size under it); COLOR 1's level byte +53 is P + 85
-OPEN_GRAIN = 'ok wait ok wait' + ' down wait' * 16
-GRAIN_2_COARSE = '^Film Grain on COLOR 1-4: 2 Coarse, Off, Off, Off$'
-# Halation Radius: its row, the 16th (under Halation, Film Grain under it); kept in the curves record's spare byte G
-# with the grain (the debug log's NOW lines)
-OPEN_RADIUS = 'ok wait ok wait' + ' down wait' * 15
-RADIUS_LINE = lambda r: f'^Halation Radius on COLOR 1-4: {r}, Bloom, Bloom, Bloom$'
-GRAIN_2_MEDIUM = '^Film Grain on COLOR 1-4: 2 Medium, Off, Off, Off$'
+# menu-order: Glow / Clarity is a page of one value (slot +49: - Glow, + Clarity). The rear dial steps it, and so does
+# the front dial, as on the camera's own one-slider pages (docs/DESIGN.md A5): Contrast's sub+1 = -1, so +1 -> 0 -> -1
+GLOW_DIAL = (f'{CONTRAST_CLICKS} {PM_MOVE("Contrast", "Glow")} main+1 wait main+1 wait expect:p:81=02 main-1 wait '
+             'expect:p:81=01 sub+1 wait expect:p:81=00 sub+1 wait expect:p:81=ff menu wait wait s1 wait wait poweroff')
+# menu-order: Halation and Film Grain are pages of two values: the rear dial steps Strength as Contrast's (+1 up), the
+# front dial the Radius / Size as Contrast's (sub+1 down)
+PAGE_DIAL = lambda row, off, two, one: (f'{CONTRAST_CLICKS} {PM_MOVE("Contrast", row)} main+1 wait main+1 wait expect:p:{off}={two}'
+                                        f' main-1 wait expect:p:{off}={one} sub+1 wait menu wait wait s1 wait wait poweroff')
+HALATION_DIAL = PAGE_DIAL('Halation', 62, '02', '01')
+# menu-order: Corrections, Vignette Correction and Noise Filter on one page (Vignette on the rear dial: slot +52, 0 On /
+# 1 Off; Noise Filter on the front, slot +51: 1 Std, 2 Low, 3 Off), drawn as card/mkrowpage.py page 2 (front value:
+# Noise Filter + 2); the row's '*' counts both. The front dial steps as Contrast's (sub+1 down) and stops at Off and
+# High (slot +51 = 4).
+CORRECTIONS_PAGE = (f's1 wait wait {OPEN_CORRECTIONS} {PAGE_V(2, 1, 2)} expect:noink:{STAR_BOX('Corrections')} '
+                    f'main-1 wait expect:p:84=01 {PAGE_V(2, 0, 2)} expect:ink:{STAR_BOX('Corrections')} '
+                    f'main+1 wait expect:p:84=00 expect:noink:{STAR_BOX('Corrections')} sub+1 wait expect:p:83=02 '
+                    f'{PAGE_V(2, 1, 1)} expect:ink:{STAR_BOX('Corrections')} sub+1 wait sub+1 wait expect:p:83=03 {PAGE_V(2, 1, 0)} '
+                    f'sub-1 wait sub-1 wait {PAGE_V(2, 1, 2)} sub-1 wait expect:p:83=04 {PAGE_V(2, 1, 3)} '
+                    f'sub-1 wait {PAGE_V(2, 1, 3)} poweroff')
+# The page reads the COLOR on screen's own Noise Filter: COLOR 2 (Picture Mode's row one step right) set to Off
+# (slot +51 = 3) shows Off while COLOR 1 keeps Std
+CORRECTIONS_COLOR_2 = (f's1 wait wait pokep:{NR_SLOT_COLOR2}=03 wait ok wait ok wait right wait '
+                       f'{PM_DOWN("Corrections")} {PAGE_V(2, 1, 0)} poweroff')
+# menu-order: the wheel screen's frame draws the camera's slider band (900 x 90 at y 510, from its layout): its ground
+# (Y 29) left of our page, also with Picture Mode opened straight onto a row page, and under the colour wheel's bar
+BAND_AT = 'expect:pxy:50,590,25,35'
+ROW_BAND = (f's1 wait wait {OPEN_CORRECTIONS} {BAND_AT} {PM_MOVE("Corrections", "Glow")} {BAND_AT} '
+            f'{PM_MOVE("Glow", "Color wheel")} {BAND_AT} poweroff')
+# row-page band (owner's camera, 2026-12-13): the camera does not draw its band (the frame's picture 10957) under the
+# row pages, so each page paints the band's grey itself from the band's top row down. The frame's three state entries
+# go back to stock (10172 / 10173 / 10172) first, as the camera shows it; then a blank point in the page's band rows
+# (right of the sliders' +, x 830, y 580) must still have the band's luma.
+NO_CAMERA_BAND = 'poke:61451d60=bc27 poke:61451d70=bd27 poke:61451d80=bc27'
+OWN_BAND_AT = 'expect:pxy:300,512,25,35'   # #159 camera-titles-4: inside the page, over its rows (830,580 is under Vignette's On box now)
+OWN_BAND = (f'{NO_CAMERA_BAND} s1 wait wait {OPEN_CORRECTIONS} {OWN_BAND_AT} {PM_MOVE("Corrections", "Glow")} {OWN_BAND_AT} '
+            f'{PM_MOVE("Glow", "Halation")} {OWN_BAND_AT} {PM_MOVE("Halation", "Film Grain")} {OWN_BAND_AT} poweroff')
+# #159 (owner, 2026-12-13: "they should go screen edge to screen edge like all the other color profile adjustments"):
+# with the camera's own band off (as on the camera), the row pages' band grey left and right of the page out to the
+# screen's edges and under it to the bottom (rowtitle.s rt_band), and the rows from x 60 as the camera's Contrast slider.
+EDGE_BAND_AT = 'expect:pxy:10,560,25,35 expect:pxy:890,560,25,35 expect:pxy:450,596,25,35 expect:ink:58,530,70,560'
+EDGE_BAND = (f'{NO_CAMERA_BAND} s1 wait wait {OPEN_CORRECTIONS} {EDGE_BAND_AT} {PM_MOVE("Corrections", "Glow")} {EDGE_BAND_AT} '
+             f'{PM_MOVE("Glow", "Halation")} {EDGE_BAND_AT} poweroff')
+# #159 camera-titles-3 (owner's photo: "the top of the titles get slightly cut off"; "the not shown live, can we make
+# that match camera theme more?"): the title and the note in the camera's title box (letters from y 460, as Contrast's;
+# rowtitle.s lifts the clip's top for them; camera-titles-2 had both from y 466 / 474).
+CAM_PLACE_AT = 'expect:ink:380,460,520,463 expect:ink:655,470,835,486'
+# camera-titles-5 (owner: "the not shown live on glow/clarity, halation, and grain is too big. we should shrink that a
+# bit"; "if it has something to the left (curves map, color circle, etc.) the title should be ... like H/S/L"; "all of
+# the glow/clarity looks bad ... (like contrast)"; "on corrections the word Vignette gets cut off at the bottom"): the
+# note a small picture (its letters from y 467, the camera's title's from 460: none over y 464 at the note's place);
+# Curves' and Color Mix's titles from x 165 (none in the middle, where camera-titles-4 had them); Glow / Clarity's value
+# on the title line at Contrast's place (x 666..698) and its knob Contrast's size (lime 36 rows across, y 538..573 at 0);
+# Vignette's letters clear of the screen's bottom rows (y 596..599).
+SMALL_NOTE = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} expect:noink:600,455,845,464 expect:ink:655,470,835,486 '
+              f'{PM_MOVE("Halation", "Film Grain")} expect:noink:600,455,845,464 poweroff')
+# camera-titles-9 (owner on camera-titles-8: the C "still gets cut off slightly"): left-aligned from a fixed start, at
+# camera-titles-7's place over the key ("Curves" from x 198, none at 191..194 where camera-titles-8 put it)
+CURVE_TITLE_LEFT = (f's1 wait wait ok wait ok wait {PM_DOWN("Highlight & Shadow")} expect:ink:200,465,300,490 expect:noink:186,465,194,490 '
+                    f'expect:noink:120,465,155,490 expect:noink:350,465,540,490 {PM_MOVE("Highlight & Shadow", "Color Mix")} '
+                    f'expect:ink:180,465,320,490 expect:noink:120,465,155,490 expect:noink:350,465,540,490 poweroff')
+GLOW_CONTRAST = (f's1 wait wait ok wait ok wait {PM_DOWN("Glow")} expect:ink:676,465,700,490 expect:pxy:449,541,150,255 '
+                 f'expect:pxy:449,570,150,255 poweroff')
+VIGNETTE_CLEAR = f's1 wait wait {OPEN_CORRECTIONS} expect:noink:100,598,300,599 poweroff'   # (the 'g' with its outline)
+# #159 camera-titles-10 (docs/DESIGN.md C10, C11; owner: "Yes, do both"): the knob in the camera's lime, 212, 255, 0
+# (luma ~213; the old 211, 235, 0 was ~201), on Halation and on Glow / Clarity; Glow / Clarity's knob 36 px of lime as
+# the camera's, on the camera's own pixels (x 432..467, y 538..573, centred 449.5, 555.5: lime at all four ends, black
+# just left of it), and its dot over the centre (x 447..452).
+KNOB_AS_CAMERA = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} expect:pxy:416,534,208,218 {PM_MOVE("Halation", "Glow")} '
+                  f'expect:pxy:432,555,208,218 expect:pxy:467,555,208,218 expect:pxy:449,538,208,218 expect:pxy:449,573,208,218 '
+                  f'expect:pxy:431,555,0,40 expect:pxy:452,527,240,255 poweroff')
+# A two-row page's dial signs are the camera's own pictures (docs/DESIGN.md B16): 42 px of ink from x 59, the rear dial's
+# on the top row, the front dial's below (white at points our smaller drawn signs did not reach).
+ROW_DIAL_SIGNS = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} expect:pxy:64,525,240,255 '
+                  f'expect:pxy:91,579,240,255 poweroff')
+# The end steps on the line's ends, as the camera's (docs/DESIGN.md A5, B4): Halation's line x 416..786 (y 534, Strength;
+# y 579, Radius). Strength 0 and 5, Radius Tight: the knob's lime on the line's end column, the band's grey just past
+# the knob (where the line went on before: half a step of line past each end knob).
+# A one-slider page's title as the camera's (docs/DESIGN.md A3, B2, B16): Glow / Clarity shows the camera's rear dial
+# sign at the title line's right end (white at x 870, y 478, as Contrast's) and its value as the camera's pictures:
+# at 0 "±" (its lower bar at x 668, y 485), at -1 "−" in the same cell (its bar at y 477, nothing at y 485).
+GLOW_TITLE = (f's1 wait wait ok wait ok wait {PM_DOWN("Glow")} expect:pxy:870,478,240,255 expect:pxy:668,485,240,255 '
+              'sub+1 wait expect:pxy:668,485,0,40 expect:pxy:668,477,240,255 expect:pxy:870,478,240,255 poweroff')
+SLIDER_ENDS = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} expect:pxy:416,534,208,218 expect:pxy:400,534,20,40 '
+               + 'main+1 wait ' * 5 + 'expect:pxy:786,534,208,218 expect:pxy:802,534,20,40 '
+               'sub+1 wait expect:pxy:416,579,208,218 expect:pxy:400,579,20,40 poweroff')
+# #159 camera-titles-6 (owner on camera-titles-5: "the rows are way to close on halation and grain, and they straight up
+# overlap in corrections"; "the tone info on curves and blue info etc on color mix also need to move to the left"; "wb
+# comp should move to the left as well"): Corrections' two rows of text with clear rows between them (y 545..550); the
+# curve and mix pages' INFO key and its frame from x 163 (none at 360..540, where they were); WB Compensation's title
+# from x ~163 (none at 470..600, where its centred title ended).
+KEYS_LEFT = (f's1 wait wait ok wait ok wait {PM_DOWN("Highlight & Shadow")} expect:ink:165,530,340,575 '
+             f'expect:noink:350,530,540,575 {PM_MOVE("Highlight & Shadow", "Color Mix")} expect:ink:165,530,340,575 '
+             f'expect:noink:350,530,540,575 poweroff')
+# camera-titles-7 (owner: "why is channel swap to the left side now? it should still be centered"; "The film sim title
+# ... is also now to the left"): WB Compensation's title rect is also Channel Swap's and the film list's, so it stays
+# the camera's (centred: "Channel Swap" from x ~333, none at 160..300); the rows' text centred on their bars again (no
+# letters over y 514 on Halation and Corrections; camera-titles-6 had them from 510); the curve and mix titles centred
+# over their key (x 163..342: none at 120..165).
+TITLE_BOX_KEPT = (f's1 wait wait ok wait ok wait {PM_DOWN("Channel Swap")} expect:ink:340,465,560,495 '
+                  f'expect:noink:160,465,300,495 {PM_MOVE("Channel Swap", "WB Compensation")} expect:noink:160,465,280,495 poweroff')
+ROWS_ON_BARS = (f's1 wait wait {OPEN_CORRECTIONS} expect:noink:100,511,300,513 {PM_MOVE("Corrections", "Halation")} '
+                f'expect:noink:100,511,300,513 poweroff')
+CAM_PLACE = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} {CAM_PLACE_AT} {PM_MOVE("Halation", "Film Grain")} '
+             f'{CAM_PLACE_AT} poweroff')
+# #159: the H/S/L and Split Tone hints' words drawn by the camera, right-aligned to the INFO key (its place in the
+# pictures left clear): ink in the word's place on the colour wheel and Split toning pages, the key where it was.
+CAM_HINT_AT = 'expect:ink:175,470,255,500 expect:ink:265,475,315,500'
+CAM_HINT_HSL = 'expect:ink:187,466,195,468 expect:noink:244,470,252,472'   # the camera's letters (taller), not the old bold ones
+CAM_HINT = (f's1 wait wait ok wait ok wait {PM_DOWN("Color wheel")} {CAM_HINT_AT} {CAM_HINT_HSL} {PM_MOVE("Color wheel", "Split toning")} '
+            f'{CAM_HINT_AT} poweroff')
+# #159: the row pages' titles drawn by the camera in its own font (rowtitle.s: DrawText at the end of the picture
+# object's draw), centred as the camera's slider titles: ink where the camera's title goes (centre x ~449), none where
+# the picture's own title was (left-aligned from x 181); the colour wheel page (the same screen) gets no title.
+CAM_TITLE_IN = 'expect:ink:400,468,500,500'
+CAM_TITLE_OLD = 'expect:noink:120,468,330,500'
+CAM_TITLE = (f's1 wait wait ok wait ok wait {PM_DOWN("Halation")} {CAM_TITLE_IN} {CAM_TITLE_OLD} '
+             f'main+1 wait {CAM_TITLE_IN} {CAM_TITLE_OLD} {PM_MOVE("Halation", "Film Grain")} {CAM_TITLE_IN} {CAM_TITLE_OLD} '
+             f'{PM_MOVE("Film Grain", "Color wheel")} expect:noink:330,462,500,500 poweroff')
+# #159 camera-titles-4 (owner's photos of camera-titles-3: "*not live is not the same wording as grain and halation. those
+# say not shown live"; "noise filter/vignette dont seem equal distance from the bottom edge"; Channel Swap's left cell "in the
+# same format/size/text as the other things"): the pages' two rows fill the band (y 510..599:
+# Vignette's On box down to y 597, camera-titles-3's to 583);
+# Channel Swap's left cell laid out as the camera's "(icon) ±0" cells (its word right of the icon, x 55..92).
+# Glow / Clarity has no note: live view shows both. Its slider's ends are named "Glow" (from x 138) and "Clarity"
+# (to x 762), with nothing between them.
+GLOW_NO_NOTE = (f's1 wait wait ok wait ok wait {PM_DOWN("Glow")} expect:ink:140,575,186,596 expect:ink:695,575,760,596 '
+                'expect:noink:195,576,425,596 expect:noink:475,576,688,596 poweroff')
+ROWS_FILL = f's1 wait wait {OPEN_CORRECTIONS} expect:pxy:650,596,100,125 poweroff'
+SWAP_CELL = f's1 wait wait ok wait ok wait {PM_DOWN("Channel Swap")} expect:ink:80,100,92,120 poweroff'
+# menu-order: Glow / Clarity as a page of one slider, - Glow, + Clarity (page 3: step 5 + the value)
+GLOW_PAGE = (f's1 wait wait ok wait ok wait {PM_DOWN("Glow")} {PAGE_V(3, 5, 0)} main+1 wait {PAGE_V(3, 6, 0)} '
+             f'main-1 wait main-1 wait {PAGE_V(3, 4, 0)} expect:p:81=ff poweroff')
+# p4: Tone Balance has no row of its own: on the Split toning row's Balance step the rear dial steps it as Contrast
+# (+1 up), and the front dial does nothing there (w8).
+BALANCE_DIAL = (f'{CONTRAST_CLICKS} {PM_MOVE("Contrast", "Split toning")} info wait main+1 wait expect:p:65=01 main+1 wait expect:p:65=02 '
+                f'sub+1 wait sub+1 wait expect:p:65=02 main-1 wait expect:p:65=01 menu wait wait s1 wait wait poweroff')
+GRAIN_DIAL = PAGE_DIAL('Film Grain', 85, '01', '01')
+# better grain g2: the Film Grain strength row (Grain Size under it); COLOR 1's level byte +53 is P + 85
+OPEN_GRAIN = f'ok wait ok wait {PM_DOWN("Film Grain")}'
+GRAIN_2_COARSE = '^film-grain: colors="2 Coarse, Off, Off, Off"$'
+# Halation with its Radius on one page (menu-order; the Radius kept in the curves record's spare byte G with the
+# grain, the debug log's NOW lines)
+OPEN_HALATION = f'ok wait ok wait {PM_DOWN("Halation")}'
+PAGE_GROUND = lambda xy: f'expect:pxy:{xy},26,32'
+PAGE_CLEAR = 'expect:pxy:860,475,8,14'           # right of the note
+RADIUS_LINE = lambda r: f'^halation-radius: colors="{r}, Medium, Medium, Medium"$'   # menu-order: Bloom retired, as built reads Medium
+# Channel Swap: the Channel Swap row; kept in the curves record's flags byte, bits 3..5
+FILTER_TITLE = '610,45,790,85'                       # "Color Filter" at the top right of its page
+FILTER_STAR_BOX = STAR_BOX('WB Compensation')          # Color Filter's '*': its row is where WB Compensation is without it
+OPEN_SWAP = f'ok wait ok wait {PM_DOWN("Channel Swap")}'
+# #252: the Shading row's cell and slider dot, read off the screen. The dot is at x 450 + 62 a step; the cell's sign
+# (its upright, the lower bar of the plus-minus) and digit (a corner only 5 has, a side only 0 has). `down`: rows below
+# the page's first.
+SHADING_SHOWS = lambda v, down=0: ' '.join(
+    [f'expect:pxy:{450 + 62 * x},556,' + ('180,230' if x == v else '0,30') for x in (-5, -1, 0, 1, 5)] +
+    [f'expect:pxy:{x},{y + 74 * down},' + ('190,255' if on else '0,150') for x, y, on in (
+        (66, 115, v >= 0), (64, 127, v == 0), (85, 110, abs(v) == 5), (75, 122, v == 0))])
+SWAP_LINE = lambda c1: f'^channel-swap: colors="{re.escape(c1)}, Off, Off, Off"$'
+GRAIN_2_MEDIUM = '^film-grain: colors="2 Medium, Off, Off, Off"$'
+GRAIN_LINE = lambda g: f'^film-grain: colors="{g}, Off, Off, Off"$'
 EDIT_RGB = f'{OPEN_RGB} main+1 wait menu wait wait'
 
 
@@ -608,17 +1444,58 @@ def PICK_ASPECT(n):
     return 'ok down down right right' + ' main+1 wait' * n
 
 
+# Shooting menu 2 > 2. Other Shooting Functions > Digital Tele-converter (its first row): On, and out.
+TELE_ON = 'menu wait sub+5 wait right wait ok wait down wait ok wait wait menu wait s1 wait wait'
+# The Live Control Panel after PICK_ASPECT (the cursor on Image Aspect): two cells left is Drive, Single -> Sequential SH2.
+DRIVE_SH2 = 'ok wait left wait left wait' + ' main+1 wait' * 5 + ' ok wait wait s1 wait wait'
+
+
+# Custom menu > 4. Information > EVF Style (setting 453: 1, 2, 3; om-emu starts at 3), its picker left to Style n, out.
+def EVF_STYLE(n):
+    return 'menu wait left wait left wait ok wait' + ' left wait' * (3 - n) + ' ok wait menu wait s1 wait wait'
+
+
 # Custom menu > Grid Settings > Displayed Grid > thirds (the 4th row), back to shooting.
 GRID_THIRDS = 'menu left ok wait down ok wait down wait down wait down wait ok wait s1 wait wait'
 
 
-# #83: where cr_rst read the tag, as the log says it (crop-start-up-restore-photo-only covers the half-press)
-AT_START_UP = 'at start-up'
+# #104: Custom menu > Grid Settings > Displayed Grid, the list's row n (0 Off .. 6 the camera's last, 7 Cross, 8 Ticks).
+def GRID_PICK(n):
+    return 'menu wait left wait ok wait down wait ok wait' + ' down wait' * n + ' ok wait s1 wait wait'
 
 
-def CROP_LINE(tag, where, then, set_to, after, now):
-    return (rf'^CROP MODES \(crop round \d+\w*\): tag {tag} {where}, Image Aspect then {then}, set to {set_to}, '
-            rf'after {after}, now {now};')
+# #167 lv9: Custom menu > 5. Grid/Other Displays > Grid Settings, rows 5 and 6 (after the camera's four): Level Color
+# (Tilted) two down from White (Yellow), Level Color (Level) two down from Green (Blue), each through its pop-up list
+LEVEL_COLOURS = ('menu wait ok wait down wait down wait down wait down wait down wait ok wait down wait down wait ok wait '
+                 'down wait ok wait down wait down wait ok wait')
+
+
+# #167 lv14: ... Grid Settings, row 5, Level Gauge, through its pop-up; again: the menu opened a second time in the
+# power-on reopens on the Grid page, so OK goes straight in. lv17: the camera's own first (the default; lv18 named
+# Standard), Caduceus below it: caduceus=True steps down to it, False up to Standard.
+def LEVEL_GAUGE(caduceus, again=False):
+    return (('menu wait ok wait' if again else 'menu wait left wait ok wait') + ' down wait' * 4 + ' ok wait'
+            + (' down wait' if caduceus else ' up wait') + ' ok wait')
+
+
+# #167 lv17 (owner: "I want the default to still be the om one, users can opt into ours"): the line on (Level Gauge >
+# Caduceus) from a camera started blank, then out of the menu (the shooting screen's panel made again, with the line's
+# boxes). Menus opened again in that power-on reopen on the Grid page: LEVEL_COLOURS and LEVEL_SHOWS go straight in.
+LEVEL_ON = 's1 wait wait ' + LEVEL_GAUGE(True) + ' s1 wait wait'
+
+
+# #167 lv19 (owner, on main: "sporatic reboots and sometimes the level line doesnt show up"): the four level widgets'
+# layout records as a panel made at the wrong moment finds them, put in after Level Gauge > Caduceus wrote the line's:
+# the camera's own (a panel made before hzc_bxs's write) or half-written (the camera's place with the line's size,
+# made during it). The menu opened and closed then makes the panel again from them.
+LEVEL_STOCK_RECS = 'poke:614329a6=8c01920111003400be01920111003400 poke:614329c6=8301920111003400b501920111003400 poke:614329d6=7a0192011a003400ac0192011a003400 poke:614329e6=7201920122003400a401920122003400'
+LEVEL_TORN_RECS = 'poke:614329a6=8c019201a8020802be019201a8020802 poke:614329c6=83019201a8020802b5019201a8020802 poke:614329d6=7a01920154010802ac01920154010802 poke:614329e6=7201920154010802a401920154010802'
+
+
+# #167 lv11: ... Grid Settings, row 8 (lv14; lv11..lv13 row 7), Level Line Shows (after the two colour rows); lv17: after
+# LEVEL_ON, through its pop-up: N down from Both
+def LEVEL_SHOWS(n):
+    return 'menu wait ok wait' + ' down wait' * 7 + ' ok wait' + ' down wait' * n + ' ok wait'
 
 
 def CROP_ASPECT_IS(v):                           # Image Aspect in the camera's settings image (M + 0x2c2) is v
@@ -626,22 +1503,32 @@ def CROP_ASPECT_IS(v):                           # Image Aspect in the camera's 
 
 
 def CROP_NOW(now):
-    return rf'^CROP MODES \(crop round \d+\w*\): .*, now {now};'
+    return rf'^crop: aspect={now} '
 
 
-def CROP_SAVES(memory, put_back, tag):           # crop83-3: saves of M from memory, crop put back after, last tag written
-    return (rf'^CROP MODES \(crop round \d+\w*\): .*; saves of M this power-on: from memory {memory} \(crop put back after '
-            rf'{put_back}\), after a menu \d+, last tag written {tag}')
+def CROP_SAVED(v):                               # crop built-in 1: the camera's saved settings hold Image Aspect v (both
+    return ((0x2c2, f'{v:02x}'), (0x32458, f'{v:02x}'))   # copies in store M), as for its own ratios
 
 
 # #97: Custom Menu > Button Settings > Button Function (photo) > Delete (the 11th row) -> Magnify (two rows up from Off
-# in its picker, first column), back to shooting. om-emu's AF-ON and Fn keys do not reach the button functions; Delete does.
-DELETE_MAGNIFY = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait up up left ok wait menu wait menu wait'
-# #101: the same row -> Keystone Comp. (its picker is 4 wide: from Off, 7 rows up and one right). Held, Delete posts
+# in its picker, first column; Off is in the last of the 4 since #250), back to shooting. om-emu's AF-ON and Fn keys do not reach the button functions; Delete does.
+DELETE_MAGNIFY = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait up up left left left ok wait menu wait menu wait'
+# #101: the same row -> Keystone Comp. (its picker is 4 wide: from Off, 7 rows up and one left). Held, Delete posts
 # its long press (om-emu: while Keystone is open); the camera's long-press handler for a Keystone state (0x610a4327, AF-ON's
 # long press there) runs the function's long-press step by the pressed button's setting: for Keystone, KEYSTONE_LONG.
-DELETE_KEYSTONE = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait' + ' up' * 7 + ' right ok wait menu wait menu wait'
+DELETE_KEYSTONE = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait' + ' up' * 7 + ' left ok wait menu wait menu wait'
 KEYSTONE_LONG = '61083d86'
+# #213: the arrow pad on Direct Function, then the up row's picker (it opens on Exp. Comp.); and the |o| button = CP
+ARROW_ROWS = 'menu left left left left left ok ok wait' + ' down' * 5 + ' ok wait left wait ok wait'
+UP_PICKER = f'{ARROW_ROWS} down wait ok wait'
+UP_ISO = f'{UP_PICKER} left ok wait menu wait menu wait'
+UP_FOCUS_STACKING = f'{UP_PICKER} down ok wait menu wait menu wait'
+UP_RAW = f'{UP_PICKER} up ok wait menu wait menu wait'
+LVKEY_CP = 'menu left left left left left ok ok down down ok wait' + ' up' * 8 + ' right ok wait menu wait menu wait'
+STACKING_LONG = '610a6d0d'                                 # Focus Stacking's state 0x5933: AF-ON's long press
+RAW_RELEASE, RAW_DIAL_RELEASE = '610ab19f', '610ab277'     # RAW's states 0x5902, choices open 0x5903: AF-ON's release
+CP_DIAL_RELEASE = '610a74a2'                               # CP's choices open (0x593d): AF-ON's release
+ISO_RELEASE = '610a8d32'                                   # ISO's state 0x5936: AF-ON's release
 # #97: Shooting Menu 1 > Image Aspect (the menu opens on the Setup tab's first page: seven pages on), its own screen
 OPEN_IMAGE_ASPECT = 'menu' + ' right' * 7 + ' down down down ok wait'
 # #97: on that screen, the row names (RAW, Large ...) left of the sizes (rear screen 900 x 600)
@@ -651,17 +1538,21 @@ ZOOM_ROW = '60c154c3'
 
 
 def CROP_ZOOM_MAPPED():                          # #97: zoom table reads given the crop's base (cr_zm), at least one
-    return r'^CROP MODES \(crop round \d+\w*\): .*; zoom reads given the base [1-9]\d*'
+    return r'^crop: .* zoom_base=[1-9]\d*'
 
 
-def CROP_SET_AGAIN(n):                           # crop83-2: times cr_chk set the crop again after its start-up restore
-    return rf'^CROP MODES \(crop round \d+\w*\): .*\), set again {n};'
+def CROP_AF_BASE():                              # crop built-in 5, cb7: the AF module's Image Aspect reads given the
+    return r'^crop: .* af_ratio=[1-9]\d*'   # crop's base (cr_afi), at least one
 
 
-# crop83-2: the camera putting the crop's base back after the start-up restore, past the settings manager (both copies of
-# Image Aspect in M, as a block copy would); a ratio picked from XPan on the control panel, whose cursor stays on the
-# Image Aspect cell after PICK_ASPECT: n steps along the list (-5 from XPan: 16:9), then OK.
-CROP_BASE_BACK = 'poke:629209c2=03 poke:62952b58=03'
+def CROP_MAGNIFY(n):                              # crop built-in 2: magnify rows narrowed to the crop (cr_zl); n a regex
+    return rf'^crop: .* magnify={n} '
+
+
+def CROP_ZB(x0, y0, x1, y1):                      # cr_zb as cr_zl leaves it: the corners {x0, y0, x1, y0, x0, y1, x1, y1}
+    return struct.pack('<8H', x0, y0, x1, y0, x0, y1, x1, y1).hex()
+
+
 
 
 # framelines-1: a frame line at a row / column of the shooting screen: that pixel differs from one 10 px inside the
@@ -682,6 +1573,10 @@ def NO_FRAME_AT_COL(x):
     return FRAME_AT_COL(x, p='same')
 
 
+# #220: Shooting Menu 2 > 1. Computational Modes > Focus Stacking > On, from the shooting screen of a fresh camera
+STACKING_ON = 'menu wait sub+5 wait down down down ok wait ok wait down wait ok wait menu wait menu wait'
+
+
 def EVF_FRAME_AT_ROW(y):
     return f'expect:pxdiff:600,{y},600,{y + 12 if y < 384 else y - 12}'
 
@@ -698,14 +1593,19 @@ def SCP_ASPECT(n):
     return 'ok wait' + (' main+1 wait' * n if n > 0 else ' main-1 wait' * -n) + ' ok wait wait'
 
 
+# #184: the full Super Control Panel's Image Aspect cell (rear screen, between the row lines at y 455 / 525) has a label
+FULL_SCP_ASPECT_BOX = '460,460,670,520'
+FULL_SCP_ASPECT_INK = f'expect:ink:{FULL_SCP_ASPECT_BOX}'
+
+
 # A valid films block in camera memory: BUNDLES.BIN and EDITS.BIN on the card change nothing, their lines as without.
 CARD_FILES_UNUSED_LINES = [
-    r"^Films: from the camera's memory; films block in camera memory at power-on: valid",
-    r'^Loaded: films \(LOOKS\) yes, film changes and pictures \(EDITS\) yes, TONES yes$',
-    r'^Card files: all match this firmware$',
-    r"^  EDITS\.BIN: on the card, not used \(kept in the camera's memory\)$",
-    r"^  BUNDLES\.BIN: on the card, not used \(kept in the camera's memory\)$",
-    r'^COLOR 1: its own settings, no film$',
+    r'^films: from="the camera" camera_block=valid ',
+    r'^loaded: films=yes edits=yes tones=yes ',
+    r'^card-files: match=yes$',
+    r'^card-file: name=EDITS\.BIN state="on the card, not used"$',
+    r'^card-file: name=BUNDLES\.BIN state="on the card, not used"$',
+    r'^color1: film="none"$',
 ]
 
 CARD_FILE_READS = ('fopen',)
@@ -721,8 +1621,8 @@ def watch_hit_seen(hits):
 def film_wb_code_waits_for_the_first_look(hits):
     """Separate WB shifts (2026-11-21): from switch-on (WATCH from the lab's start), nothing answers or stores a film's
     WB shift before the first look (cm_go: the films in): no fw_gv (a film's shift given to the camera's screens), no
-    fw_sv (a slot's shift read, also for a photo), no fw_ued (a change by the camera's screens caught). After it they
-    run: the WB screen on a film reads and writes the film's shift."""
+    fw_sv (a slot's shift read, also for a photo), no fw_dif (the shift compared for the WB '*'), no fw_ued (a change by
+    the camera's screens caught). After it they run: the WB screen on a film reads and writes the film's shift."""
     names = [h[0] for h in hits]
     first = names.index('cm_go') if 'cm_go' in names else len(names)
     early = sorted({n for n in names[:first] if n != 'cm_go'})
@@ -773,8 +1673,9 @@ LOG_WRITER = ('lg_write', 'lg_out', 'fopen')
 
 
 def log_written_off_the_shutter_task(hits):
-    """CADLOG.TXT opened at least once, never inside lg_write, never in the HLS_EVENT task; lg_write in that task."""
-    errors, inside, opens = [], False, 0
+    """CADLOG.TXT opened at least once, never in the HLS_EVENT task; lg_write in that task, and no file opened inside it
+    but DEBUG.TXT (once: is the log on)."""
+    errors, inside, opens, looks = [], False, 0, 0
     for n, s, tid, hls in hits:
         if n == 'lg_write':
             inside = True
@@ -782,25 +1683,52 @@ def log_written_off_the_shutter_task(hits):
                 errors.append(f'lg_write in task {tid}, not the HLS_EVENT task {hls}')
         elif n == 'lg_out':
             inside = False
+        elif (s or '').endswith('DEBUG.TXT'):
+            looks += 1
+        elif inside and tid == hls:
+            errors.append(f'{s} opened inside lg_write (the shutter handler)')
         elif (s or '').endswith('CADLOG.TXT'):
             opens += 1
-            if inside:
-                errors.append('CADLOG.TXT opened inside lg_write (the shutter handler)')
             if tid == hls:
                 errors.append(f'CADLOG.TXT opened in the HLS_EVENT task ({tid})')
-    return errors + ([] if opens else ['CADLOG.TXT never opened'])
+    return errors + ([] if opens else ['CADLOG.TXT never opened']) + \
+        ([] if looks == 1 else [f'DEBUG.TXT looked for {looks} times, want once'])
+
+
+# #202: at the first write of a power-on the log writer copies the last power-on's CADLOG.TXT to CADPREV.TXT (lg_keep).
+def log_kept_once_by_the_writer(hits):
+    """CADPREV.TXT opened once, in the writer's task, before the first CADLOG.TXT write (its second open: the first
+    reads the old log)."""
+    opens = [(s.rsplit('\\', 1)[-1], tid, hls) for _, s, tid, hls in hits if (s or '').endswith(('CADLOG.TXT', 'CADPREV.TXT'))]
+    names = [n for n, _, _ in opens]
+    return ([] if names[:3] == ['CADLOG.TXT', 'CADPREV.TXT', 'CADLOG.TXT'] and names.count('CADPREV.TXT') == 1
+            else [f'opened {names}']) + \
+        [f'{n} opened in the HLS_EVENT task ({tid})' for n, tid, hls in opens if tid == hls]
+
+
+def last_32_events(lines):
+    """The 32 newest events, newest first, with times that fall down the table. A full report is cut in [DIAG], after them."""
+    rows = [l.split() for l in lines[lines.index('[EVENTS]') + 2:lines.index('[DIAG]')]]
+    numbers, times = [int(r[0]) for r in rows], [float(r[1]) for r in rows]
+    newest = int(re.search(r' events=(\d+)', lines[1]).group(1))
+    return ([] if numbers == list(range(newest, newest - 32, -1)) else [f'events {numbers}, want 32 from {newest} down']) + \
+        ([] if times == sorted(times, reverse=True) and times[0] > times[-1] else [f'event times {times}'])
 
 
 # glow-shots-1 (owner, 2026-11-19: "I cannot take more than one picture in a row if I have glow or halation on"): the
-# log's third line times our code at each shutter event (the shutter waits for it), the background CADLOG.TXT writes
+# log's timing lines time our code at each shutter event (the shutter waits for it), the background CADLOG.TXT writes
 # and our passes on each photo. om-emu takes no photos and its counter barely moves, so the times themselves are
-# camera-only; here: the line is there, every logged event is timed in the HLS_EVENT task after lg_write, and every
+# camera-only; here: the lines are there, every logged event is timed in the HLS_EVENT task after lg_write, and every
 # background write is timed in the writer's task.
-SHOT_TIMING_LINE = (r'^Shot timing \(ms\): our code at shutter events last \d+, longest \d+ \(event \d+\); '
-                    r'log file writes last \d+, longest \d+; photos with our passes \(Halation, Border, CPU grain\) '
-                    r'0, last 0, longest 0; Halation\'s last photo: pass A 0, map 0, pass C 0, pauses for the camera 0 '
-                    r'\(0 ms\); stacks at Halation [0-9A-Fa-f]{8}, grain tile [0-9A-Fa-f]{8}; Halation\'s longest photo 0 '
-                    r'\(pass A 0, map 0, pass C 0, pauses for the camera 0 \(0 ms\)\); longest single pause 0 ms$')
+SHOT_TIMING_LINES = [
+    r'^shot-timing: last_ms=\d+ max_ms=\d+ max_at_event=\d+$',
+    r'^log-build: last_us=\d+ max_us=\d+$',
+    r'^log-writes: last_ms=\d+ max_ms=\d+$',
+    r'^photo-passes: photos=0 last_ms=0 max_ms=0 max_at_photo=0 cpu_grain=0 no_aspect=0$',
+    r'^halation-last: pass_a_ms=0 map_ms=0 pass_c_ms=0 pauses=0 pause_ms=0$',
+    r'^halation-longest: total_ms=0 pass_a_ms=0 map_ms=0 pass_c_ms=0 pauses=0 pause_ms=0 max_pause_ms=0$',
+    r'^halation-photos: waited=0 no_glow=0$',
+]
 SHOT_TIMING = ('lg_write', 'lg_ptm', 'lg_wkw', 'lg_ums')
 
 
@@ -836,30 +1764,444 @@ CK_WORDS = ['none', 'none (its film has some)', "its film's", 'changed']   # has
 
 
 def ck_line(mem, card, matches, on_builtin, with_values):
-    """CADLOG's CURVES.BIN lines (debug log dl9, v0.30 test 10: START-UP's file line and NOW's line per COLOR):
+    """CADLOG's curves-file line (STARTUP) and curves-mix line (NOW, a word per COLOR):
     on_builtin / with_values are bit masks, bit k-1 for COLOR k."""
     words = [CK_WORDS[2 * (with_values >> k & 1) + (1 - (on_builtin >> k & 1))] for k in range(4)]
-    return [rf"^CURVES\.BIN \(each film's built-in curves and mix\): in camera memory: {mem}; this power-on's card: {card}; "
-            rf"films it matches: {matches}$",
-            '^Curves / mix on COLOR 1-4: ' + re.escape(', '.join(words)) + '$']
+    return [rf'^curves-file: in_camera={mem} card="{card}" films_matched={matches}$',
+            '^curves-mix: colors="' + re.escape(', '.join(words)) + '"$']
 
+
+# #114 fix114-2 (owner, 2026-11-27): ART BKT takes no COLOR 1-4. The camera keeps the ART BKT ticks in setting 35668,
+# a word per picture-mode code from 0x62952724 (COLOR 1-4 = codes 0x417..0x41a), each COLOR's also in setting 63521
+# (a byte each from 0x62959a43). Shooting Menu 2 > 3. Bracketing > ART BKT > ART BKT Setting (from the menu as a blank
+# camera opens it after a half-press: Setup 1). On v0.41-beta3 the list's 36th row (down 35 from the top) is COLOR 1;
+# without COLOR 1-4 the list has 44 rows and its 36th is Color Creator (code 0x249), the row after Monochrome Profile 4.
+ABKT_TICK = lambda code: 0x62952724 + 4 * code
+ABKT_COLOR1, ABKT_CREATOR = 0x417, 0x249
+ABKT_LIST = 'menu wait' + ' right wait' * 17 + ' down wait' * 4 + ' ok wait down wait ok wait'
+ABKT_OUT = ' menu wait menu wait menu wait menu wait'
+# Film ISO (firmware/src/isocard.s, isoblock.s): card files OM3MOD/CODE.BIN (the code, from the build) and
+# OM3MOD/FILMISO.BIN (each film's own ISO, card/mkfilmiso.py; LookLab writes the same). The films are the release's
+# LOOKS.BIN, with made-up ISOs. Settings: 1701 = the ISO as picked, 6 = the ISO in use (Sv x 256: 800 = 2048,
+# 1600 = 2304, L80 = 1194, L100 = 1280; 0 = Auto). From COLOR 1 on the shooting screen, with the super control panel
+# left open on its Picture Mode cell (as PICK_FILM_1 / PICK_NEXT_FILM): FILM 1, then the next film each time; FI_CLOSE
+# leaves the panel.
+FI_FILM_1 = 'ok wait ok wait right wait right wait right wait right wait ok wait wait'
+FI_NEXT = 'ok wait ok wait right wait ok wait wait'
+FI_CLOSE = 'menu wait wait'
+FI_FILM_2 = f'{FI_FILM_1} {FI_NEXT} {FI_CLOSE}'
+# The panel's ISO cell (from the Picture Mode cell: up, up, right x 3; om-emu 2026-12-01), its dials, its ISO screen
+FI_ISO_CELL = 'ok wait up wait up wait right wait right wait right wait'
+FI_ISO_CELL_BACK = 'left wait left wait left wait down wait down wait'   # the panel's cursor back on Picture Mode
+FI_ISO_IS = lambda v: f'expect:val:1701={v} expect:val:6={v}'
+FI_CARD = {'CODE.BIN': 'ISOLOCK_BIN', 'FILMISO.BIN': 'FILMISO_A'}      # FILM 2 = 800, FILM 3 = 1600
+FI_LOW_CARD = {'CODE.BIN': 'ISOLOCK_BIN', 'FILMISO.BIN': 'FILMISO_LOW'}   # FILM 2 = L80, FILM 3 = L100
+FI_LINE = lambda rest: r'^film-iso: code=1 file=' + rest
+P_ISO = lambda iso: [r'^mode: name="P" ', rf'^exposure: .* iso={iso} ']   # NOW and CAMERA: in P, the camera's ISO
+FI_HOOK_STOCK = 'expect:mem:603f1ea1=f1e6831f8c'   # the camera's Set(id, value) as stock: nothing written
+FI_HOOK_IN = 'expect:mem:603f1ea1=dc'              # the card file's jump (its opcode, written last)
+FI_NO_CARD = 'poke:{MS_A}=00000000 poke:{MS_B}=00000000 poke:{MS_C}=00000000'   # hl_ok: no medium mounted
+
+# Peaking from the menu (firmware/src/peakmenu.s, peakhp.s, peakhooks.s): two rows added to the camera's MF Assist
+# page (AF tab, page "7.MF" 15 pages left of where the menu opens, MF Assist its first row; our rows its 4th and 5th,
+# om-emu 2026-12-04): "Peaking at half-press" (0 Off, 1 Keep on, 2 Half-press only) and "Peaking stays on" (0 Off,
+# 1 On), kept in the camera's settings store (M +0x3FF00, 'OMPM'). OK on a row steps it to its next value in place
+# (after the last, Off). om-emu draws no live view, so the tests watch the camera's own stopPeaking (0x60cedf72: it
+# takes peaking off the picture), startPeaking's "restrict bits off" (0x60c0cf20), the hook sites' bytes and the GUI's
+# MF Assist kind. The shooting sequence runs only with om-emu's components on (CAMAPP=3 in the driver); om-emu's
+# power-off does not finish in that mode (S-SHUTDOWN, also on a build without this feature), so those runs end with a
+# half-press click, whose release writes the debug log, and no power-off.
+# Custom Menu > Button Settings > Button Function (photo) > Delete (the 11th row) -> Peaking (from Off: three rows up,
+# one left), back to shooting. Delete reaches the button functions in om-emu (the #97 note).
+PK_DELETE_PEAKING = ('menu left left left left left ok ok' + ' down' * 10 +
+                     ' ok wait up up up left ok wait menu wait menu wait')
+PK_STOP = '60cedf72'
+# Dial Swap: the same Delete row -> Dial Swap (#250: Dial Swap, Picture Mode, Off in its picker, so two left from Off), back to shooting.
+DS_DELETE = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait left left ok wait menu wait menu wait'
+# #137 Picture Mode on a button (pmbtn.s): the Delete row -> Picture Mode (just before Off: one left); the |o|
+# button (om-emu 'lvkey', stills sid 1292, the third row) the same, from its own function, one row above
+# Off and two to the left. |o| goes through the shared assignable-button event.
+PM_DELETE = 'menu left left left left left ok ok' + ' down' * 10 + ' ok wait left ok wait menu wait menu wait'
+PM_LVKEY = 'menu left left left left left ok ok down down ok wait down right ok wait menu wait menu wait'
+# The arrow pad (its row, the sixth) on Direct Function, then |o| (row 3, three up) set to Picture Mode: the owner's
+# set-up (pm3: Up on Dial Swap needs it)
+PM_PADLV = ('menu left left left left left ok ok wait down down down down down ok wait left wait ok wait up up up ok '
+            'wait down right ok wait menu wait menu wait')
+PM_LINE = lambda p, o, f: rf'^picture-mode-button: presses={p} opened={o} panel_turned={f} checked=\d+$'
+FRONT_POS1, FRONT_POS2 = 0x612f2788, 0x612f2878   # the front dial's position-1 / position-2 tables (ds_res's answer)
+# Lowest S/S on a dial: A's Dial Function (Custom Menu, its first page from the right), the rear dial's position-1 box
+# set to ISO-A Lowest S/S (up four times from the stock Exposure Comp.: F-number, Off, ISO-A Upper Limit, ours), back
+# to shooting.
+LS_SET = ('s1 wait wait menu wait' + ' left' * 12 + ' wait down wait ok wait ok wait down wait ok wait up wait up wait up '
+          'wait up wait ok wait s1 wait wait')
+# ... set to ISO-A Upper Limit instead (up three times: the ring's last entry, after Lowest S/S).
+LU_SET = ('s1 wait wait menu wait' + ' left' * 12 + ' wait down wait ok wait ok wait down wait ok wait up wait up wait up '
+          'wait ok wait s1 wait wait')
+# ... its position-2 rear box (the third) instead: ISO by default, down three times (WB, CWB Kelvin, ours).
+LS_SET2 = ('s1 wait wait menu wait' + ' left' * 12 + ' wait down wait ok wait ok wait down wait ok wait right wait right '
+           'wait down wait down wait down wait ok wait s1 wait wait')
+# ... then EVF Style n from there (the menu opens again on Custom Menu 1; three pages right, 4. Information's first row,
+# its picker left from Style 3), off: the next boot looks through the viewfinder in that style.
+def LS_THEN_EVF_STYLE(n):
+    return (' menu wait right wait right wait right wait ok wait' + ' left wait' * (3 - n) +
+            ' ok wait menu wait s1 wait wait poweroff')
+
+
+# The numbers the screen draws, read from the GUI variables (their records 16 B from 0x603701a4, the value's pointer at
+# +8): the shutter speed's display code (33 +0: 1/250 = 25000, 1/400 = 40000), the ISO (38 +412, u32).
+SPEED_SHOWN = lambda n: f'expect:mem:603703bc+0*+0={struct.pack("<I", n).hex()}'
+ISO_SHOWN = lambda n: f'expect:mem:6037040c+0*+19c={struct.pack("<I", n).hex()}'
+
+
+def second_updater_ran(hits):
+    """The camera's second shooting-screen updater sent items (it does at viewfinder Styles 1 / 2 only)."""
+    return [] if hits else ['the second updater never ran: not at viewfinder Style 1 / 2']
+
+
+# ... then Delete set to Dial Swap from there (the menu opens again on Custom Menu 1, Dial Settings: Button Settings is
+# just above; DS_DELETE's own path starts from the P menu's first page and does not reach it after LS_SET2).
+LS_DEL = (' menu wait up wait ok wait ok wait' + ' down' * 10 + ' wait ok wait left wait left wait ok wait s1 wait wait')
+PK_CLEAR_16 = '60c0cf20'
+PK_ENV = (('CAMAPP', '3'),)
+PK_STOCK = ('expect:mem:60cc3c75=dd6ea20200e020 expect:mem:60cc49ae=a501c80e expect:mem:60cc5057=a501c80d '
+            'expect:mem:60cc6399=ddb67c0200b014 expect:mem:60ced7d5=ddab43f2fff0d8')
+PK_IN = ('expect:mem:60cc3c75=dd expect:mem:60cc3c7a=e020 expect:mem:60cc49ae=a501c802 expect:mem:60cc5057=a501c802 '
+         'expect:mem:60cc6399=dd expect:mem:60cc639e=b014 expect:mem:60ced7d5=dd expect:mem:60ced7da=f0d8')
+PK_PA_STOCK = 'expect:mem:610aae0f=dd972ffeff8008 expect:mem:61081b5f=dd58830300f018'
+PK_PA_IN = 'expect:mem:610aae0f=dd expect:mem:610aae14=8008 expect:mem:61081b5f=dd expect:mem:61081b64=f018'
+PK_ONNOW = 'expect:mem:62b7f7e8=03000000 expect:mem:6242a734=0300000001000000'   # the button's peaking on (kind 3)
+PK_OFFNOW = 'expect:mem:62b7f7e8=00000000 expect:mem:6242a734=0000000000000000'
+PK_END = 's1 wait wait wait'                       # the release writes the debug log (no power-off with CAMAPP=3)
+# PEAK in the top row, in the [HDMI] indicator's place: a pixel inside its lettering that is clear in the remaining
+# movie time's, and one beside both, on the rear screen (900 x 600; om-emu 2026-12-02): they differ only while it shows
+PK_PIN = '411,19,470,20'
+# the camera's own MF Assist > Peaking (setting 566) On: its second row, On right of Off; in a boot of its own
+PK_CAMERA_PEAKING_ON = ('wait wait s1 wait wait menu' + ' left' * 15 + ' ok wait down ok wait right ok wait menu wait menu wait '
+                        'menu wait expect:val:566=1 s1 wait wait poweroff')
+PK_ARMED = f's1 wait wait {PK_DELETE_PEAKING} s1 wait wait delete wait wait'   # the button's peaking switched on
+# the button's peaking on, then the shutter held half: stopPeaking calls while it is held (n), then the release
+PK_HELD = lambda n: (f'{PK_ARMED} count:{PK_STOP}:* s1:down wait wait expect:count:{PK_STOP}={n} s1:up wait wait')
+PK_ROWS = lambda r1, r2: ('menu' + ' left' * 15 + ' ok wait down down down' + ' ok wait' * r1 + ' down wait' +
+                          ' ok wait' * r2 + ' menu wait menu wait menu wait')
+PK_ROWS_ARE = lambda r1, r2: rf'^peaking: half_press={r1} stays_on={r2} '
+PK_LINE = lambda r1, r2, hooks, kept, only=0, showed=0, pc=None, pa=None: (
+    PK_ROWS_ARE(r1, r2)
+    + rf'hooks={hooks} kept={kept} half_only={only} half_only_shown={showed} peak_sign='
+    + (str(pc) if pc is not None else ('1' if hooks == 1 and r1 else '0'))
+    + ' on_hooks={} on_wanted={} on_kind={} on_back={} on_refused={} on_button_offs={}$'.format(
+        *(pa or (1 if hooks == 1 else 0, 0, r'\d+', 0, 0, r'\d+'))))    # stays on's hooks go in with the others
+
+
+def film_iso_waits_for_the_first_look(hits):
+    """Film ISO: from switch-on nothing of it before the first look (cm_go): CODE.BIN is opened (pi_open) and
+    checked (pi_tagref) only after it."""
+    names = [h[0] for h in hits]
+    first = names.index('cm_go') if 'cm_go' in names else len(names)
+    early = sorted({n for n in names[:first] if n != 'cm_go'})
+    errors = [f'Film ISO code ran before the first look: {early}'] if early else []
+    if 'cm_go' not in names:
+        errors.append('no first look (cm_go)')
+    for n in ('pi_open', 'pi_tagref'):
+        if n not in names[first:]:
+            errors.append(f'{n} did not run after the first look')
+    return errors
+
+
+# Peaking from the menu: the two rows set (OK steps each in place), in a boot of their own
+PK_SET = lambda r1, r2: Boot(f'wait wait s1 wait wait {PK_ROWS(r1, r2)} s1 wait wait poweroff',
+                            expect=[PK_ROWS_ARE(r1 % 3, r2 % 2)])
 
 TESTS = {
-    'boot-smoke': [
-        Boot('s1 wait wait poweroff', expect=[
-            r'^Card files: all match this firmware$',
-            r'^Loaded: films \(LOOKS\) yes,',
-            r'^Loaded: GUIDES code block yes,',
-            r'^Films: from the card',
-            r'^Films block in camera memory: writes 1,',
+    'boot-smoke': [        # the card files are checked after the first log: the second click's has the answer
+        Boot('s1 wait wait s1 wait wait poweroff', expect=[
+            r'^card-files: match=yes$',
+            r'^loaded: films=yes ',
+            r'^loaded: .* guides_code=yes ',
+            r'^films: from="the card',
+            r'^films-block: writes=1 ',
         ]),
     ],
+    # #31 listening fl1 (fnlever.s): each Fn lever flip the camera's lever routine handles and each Drive change through
+    # SetValue is noted in the debug log. om-emu leaves section 6's ready bit clear, so the gate is opened by a poke (the
+    # camera sets it while it starts). om-emu's lever bit: 1 = position 1, 0 = position 2. These tests start the lever
+    # at position 2 (LeverBoot), where om-emu started E147 before 88e6502.
+    'fn-lever-flips-in-debug-log': [
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait lever:1 wait lever:0 wait s1 wait wait poweroff', expect=[
+            r'^fn-lever: photo_fn=\d+ movie_fn=\d+ pos=2 .* flips=2 missed=0$',
+            LEVER_EVENT(r'flip_fn=\d+ pos=1') + LEVER_KEPT(1) + r'\n' + LEVER_EVENT(r'flip_fn=\d+ pos=2') + LEVER_KEPT(2)
+            + LEVER_LAST]),   # fl3: the values kept at each flip
+    ],
+    'fn-lever-drive-change-in-debug-log': [
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait ok wait down wait down wait main+1 wait s1 wait wait poweroff',
+             expect=[LEVER_EVENT(r'drive_set=\d+ pos=\d')]),
+    ],
+    'fn-lever-puts-drive-back': [            # Drive set on position 1 only: position 2 keeps the one it had
+        LeverBoot(FN_ONE_DRIVE, expect=[
+            LEVER_EVENTS(r'flip_fn=\d+ pos=2', r'drive_put_back=(\d+) pos=2', r'flip_fn=\d+ pos=1',
+                         r'drive_put_back=(?!\1\b)\d+ pos=1') + LEVER_LAST,
+            r'^fn-lever-kept: drive=(\d+)/(?!\1\b)\d+ subject=\d+/\d+ last_pos=1 live=yes put_back=2 writes=\d+ waiting=0/0$']),
+    ],
+    'fn-lever-drive-kept-over-power-off': [
+        LeverBoot(FN_ONE_DRIVE),
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait poweroff', expect=[       # om-emu starts on position 2
+            LEVER_FIRST + LEVER_EVENT(r'live=\d+ pos=2') + r'\n'
+            + LEVER_EVENTS(r'drive_kept_left=(\d+) pos=2', r'drive_put_back=(?!\1\b)\d+ pos=2'),
+            r'^fn-lever-kept: drive=(\d+)/(?!\1\b)\d+ subject=\d+/\d+ last_pos=2 live=yes put_back=1 ']),
+    ],
+    # om-emu's panel writes it without SetValue, as a way fl2 missed. Control camapp 1: under om-emu 88e6502's camapp 3 a
+    # Subject Detection change leaves the camera stuck (later lever flips unlogged, the power-off hung), stock too.
+    'fn-lever-puts-subject-detection-back': [
+        LeverBoot(f'poke:a32de58c=ff030000 s1 wait wait lever:1 wait {FN_SUBJECT_NEXT} s1 wait wait lever:0 wait s1 wait wait '
+             'lever:1 wait s1 wait wait poweroff', expect=[
+            LEVER_EVENTS(r'flip_fn=\d+ pos=2', r'subject_kept_left=(\d+) pos=2', r'subject_put_back=(?!\1\b)\d+ pos=2',
+                         r'flip_fn=\d+ pos=1', r'subject_put_back=\1 pos=1') + LEVER_LAST,
+            r'^fn-lever-kept: drive=\d+/\d+ subject=(\d+)/(?!\1\b)\d+ last_pos=1 live=yes put_back=2 '],
+             env=(('CAMAPP', '1'),)),
+    ],
+    # fl5 (fl4's camera test: a put back at the first release never reached the camera, yet was counted, and the next
+    # flip kept the camera's values for that position). om-emu's camera always takes the write, so the tests mark a
+    # put back as waiting by a poke: position 2's kept Drive 11 that the camera does not have (drive 0 now).
+    'fn-lever-put-back-that-did-not-take-tried-again': [
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait lever:1 wait s1 wait wait lever:0 wait s1 wait wait '
+             'poke:{fnl_rk}=000b000001 poke:{fnl_pb}=0100 s1 wait wait poweroff', expect=[
+            LEVER_EVENT(r'drive_put_back=11 pos=2') + LEVER_LAST,
+            r'^fn-lever: photo_fn=\d+ movie_fn=\d+ pos=2 drive=11 ',
+            r'^fn-lever-kept: drive=0/11 .* waiting=0/1$']),
+    ],
+    'fn-lever-waiting-put-back-not-kept-at-a-flip': [     # tries used up: still waiting, so the flip keeps no Drive
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait lever:1 wait s1 wait wait lever:0 wait s1 wait wait '
+             'poke:{fnl_rk}=000b000001 poke:{fnl_pb}=0104 lever:1 wait s1 wait wait poweroff', expect=[
+            LEVER_EVENT(r'flip_fn=\d+ pos=1') + r'\n' + LEVER_EVENT(r'subject_kept_left=\d+ pos=1') + LEVER_LAST,
+            r'^fn-lever-kept: drive=0/11 .* last_pos=1 .* waiting=0/0$']),
+    ],
+    # fl6 (fl5's camera test: the lever moved while the camera was off reached the camera's lever store by a stock
+    # path the hook does not see). The store is poked to position 2 while om-emu's lever stays on 1: at the next release
+    # the move is caught and handled as a flip.
+    'fn-lever-move-the-hook-missed-caught-at-a-release': [
+        LeverBoot(f'poke:a32de58c=ff030000 s1 wait wait lever:1 wait {FN_DRIVE_NEXT} s1 wait wait poke:62b7f7d4=01000000 '
+             's1 wait wait poweroff', expect=[
+            LEVER_EVENT(r'missed_flip_fn=\d+ pos=2') + r'\n'
+            + LEVER_EVENTS(r'drive_kept_left=(\d+) pos=2', r'drive_put_back=(?!\1\b)\d+ pos=2'),
+            r'^fn-lever: photo_fn=\d+ movie_fn=\d+ pos=2 .* missed=1$',
+            r'^fn-lever-kept: drive=(\d+)/(?!\1\b)\d+ .* last_pos=2 ']),
+    ],
+    # fl7 (owner, 2026-12-05: "switch without the halfpress when the camera comes on"): a lever moved while the camera
+    # was off gets its position's values at the GUI's first state change (the end of start-up, as the films and the
+    # crop), before any shutter event; the first release checks them once more (waiting 0 / 1: they held).
+    'fn-lever-moved-while-off-put-back-at-start-up': [
+        LeverBoot(FN_ONE_DRIVE),
+        LeverBoot('poke:a32de58c=ff030000 s1 wait wait poweroff', expect=[       # om-emu starts on position 2
+            LEVER_FIRST + LEVER_EVENT('live=1 pos=2', 0) + r'\n'
+            + LEVER_EVENTS(r'drive_kept_left=(\d+) pos=2', r'drive_put_back=(?!\1\b)\d+ pos=2', event=0),
+            r'^fn-lever-kept: drive=(\d+)/(?!\1\b)\d+ .* last_pos=2 .* waiting=0/1$']),
+    ],
+    # fl7: once live, a lever move the hook missed (the camera's "off" that does not end the power-on) is caught at the
+    # next GUI state change (here the menu opened), before the next shutter event: the event number of the release
+    # before it.
+    'fn-lever-move-the-hook-missed-caught-at-a-screen-change': [
+        LeverBoot(f'poke:a32de58c=ff030000 s1 wait wait lever:1 wait {FN_DRIVE_NEXT} s1 wait wait poke:62b7f7d4=01000000 '
+             'menu wait menu wait wait s1 wait wait poweroff', expect=[
+            LEVER_EVENT(r'missed_flip_fn=\d+ pos=2', 3) + r'\n'
+            + LEVER_EVENTS(r'drive_kept_left=(\d+) pos=2', r'drive_put_back=(?!\1\b)\d+ pos=2', event=3)]),   # 3: the release before; om-emu's own lever check then flips
+                                                          # back to its lever (position 1), as the poke left them apart
+    ],
+    # #144: one set per mode (P / A / S / M / B, C1..C5), as the films' custom-mode record. FN_P_SET leaves P with a
+    # Drive on position 1 (position 2 the one it had), the lever on position 1. In C1 (never assigned, Save Settings:
+    # Reset) a Drive set on position 2 is C1's own: back in P, the flip to position 2 puts P's back, not C1's, and C1's
+    # change is not kept (Reset: its set stays empty in the record).
+    'fn-lever-custom-mode-keeps-its-own': [
+        LeverBoot(f'{FN_P_SET} {FN_TO_C1} lever:0 wait s1 wait wait {FN_DRIVE_AGAIN} s1 wait wait lever:1 wait s1 wait wait '
+                  f'mode:{MODE_DIAL_P} wait wait wait s1 wait wait lever:0 wait s1 wait wait poweroff', expect=[
+            LEVER_EVENTS('to_c=1 pos=1', r'drive_set=(\d+) pos=2', 'to_pasmb=0 pos=1', r'flip_fn=\d+ pos=2',
+                         r'drive_put_back=(?!\1\b)\d+ pos=2') + LEVER_LAST,
+            r'^fn-lever-modes: now=P\nfn-lever-mode: name=C1 drive=255/255 subject=255/255 pos=255\n',
+            r'^fn-lever-mode: name=P drive=(\d+)/(?!\1\b)\d+ subject=\d+/\d+ pos=2$']),
+    ],
+    # Assign > Set to C1 copies P's set (with the values now for the lever's position): in C1 the flip to position 2
+    # puts back P's position-2 Drive.
+    'fn-lever-assign-copies-the-set-to-the-custom-mode': [
+        LeverBoot(f'{FN_P_SET} {ASSIGN_C1} s1 wait wait {FN_TO_C1} lever:0 wait s1 wait wait poweroff', expect=[
+            LEVER_EVENTS('assigned_c=1 pos=1', 'to_c=1 pos=1', r'flip_fn=\d+ pos=2', r'drive_put_back=\d+ pos=2'),
+            r'^fn-lever-modes: now=C1\nfn-lever-mode: name=C1 drive=(\d+)/(?!\1\b)(\d+) subject=\d+/\d+ pos=1\n'
+            r'(?:.*\n)*?fn-lever-mode: name=P drive=\1/\2 ']),
+    ],
+    # Save Settings: Hold on C1 (after the Assign the menu opens on Custom Mode): a Drive set on position 2 in C1 is
+    # kept in C1's set; P's stays as it was.
+    'fn-lever-custom-mode-on-hold-keeps-its-changes': [
+        LeverBoot(f'{FN_P_SET} {ASSIGN_C1} s1 wait wait {FN_C1_HOLD} s1 wait wait {FN_TO_C1} lever:0 wait s1 wait wait '
+                  f'{FN_DRIVE_AGAIN} s1 wait wait lever:1 wait s1 wait wait poweroff', expect=[
+            LEVER_EVENTS(r'drive_set=(\d+) pos=2', r'flip_fn=\d+ pos=1', r'drive_kept_left=\1 pos=1'),
+            r'^fn-lever-modes: now=C1\nfn-lever-mode: name=C1 drive=\d+/(\d+) subject=\d+/\d+ pos=1\n'
+            r'(?:.*\n)*?fn-lever-mode: name=P drive=\d+/(?!\1\b)\d+ ']),
+    ],
+    # Dial Swap (dialswap.s): Delete set to Dial Swap (DS_DELETE). om-emu starts with Fn Lever Function = mode2 (534 = 4),
+    # the lever on position 2, so the dials have position 1's jobs; a press gives them position 2's (as mode1's flip).
+    # The resolver's table is checked where ds_res hands it back (0x6108355a, a2): FRONT_POS1 / FRONT_POS2.
+    'dial-swap-press-switches': [
+        Boot(f's1 wait wait {DS_DELETE} s1 wait wait delete wait s1 wait wait poweroff', expect=[
+            r'^dial-swap: on=yes presses=1 lever_ended=0 other_callers=\d+$']),   # others: the key's other events
+    ],
+    'dial-swap-front-dial-takes-position-2-job': [
+        Boot(f's1 wait wait {DS_DELETE} s1 wait wait delete wait hit:6108355a:a2={FRONT_POS2} main+1 wait expect:hit '
+             's1 wait wait poweroff', expect=[r'^dial-swap: on=yes presses=1 ']),
+    ],
+    'dial-swap-second-press-switches-back': [
+        Boot(f's1 wait wait {DS_DELETE} s1 wait wait delete wait wait delete wait hit:6108355a:a2={FRONT_POS1} main+1 '
+             'wait expect:hit s1 wait wait poweroff', expect=[r'^dial-swap: on=no presses=2 lever_ended=0 ']),
+    ],
+    'dial-swap-screen-follows-at-a-press': [   # the screen's state filler takes its position-2 branch (ds_f8 ->
+        # 0x6122db53), so the screen picks the camera's position-2 marks builder; before the press it took 0x6122dc20
+        Boot(f's1 wait wait {DS_DELETE} s1 wait wait hit:6122db53:d0=1 delete wait expect:hit s1 wait wait poweroff',
+             expect=[r'^dial-swap: on=yes presses=1 ']),
+    ],
+    'dial-swap-ended-by-the-lever': [               # the lever's flip (fnlever.s) ends it; gate opened as fn-lever's
+        LeverBoot(f'poke:a32de58c=ff030000 s1 wait wait {DS_DELETE} s1 wait wait delete wait lever:1 wait s1 wait wait '
+             'poweroff', expect=[r'^dial-swap: on=no presses=1 lever_ended=1 ']),
+    ],
+    # #137 Picture Mode on a button (pmbtn.s): the press and release do OK's, and the panel OK opens comes up on
+    # Picture Mode (ID_ST_DIRECT_PICTUREMODE_ART) instead.
+    'picture-mode-button-opens-picture-mode': [
+        Boot(f's1 wait wait {PM_DELETE} s1 wait wait delete wait {PICTURE_MODE} s1 wait wait poweroff',
+             expect=[PM_LINE(1, 1, 1)]),
+    ],
+    'picture-mode-button-assignable-button': [      # |o|: the shared custom-button press / release (0x1000032 / 33)
+        Boot(f's1 wait wait {PM_LVKEY} s1 wait wait lvkey wait {PICTURE_MODE} s1 wait wait poweroff',
+             expect=[PM_LINE(1, 1, 1)]),
+    ],
+    'picture-mode-button-with-the-arrow-pad-on-direct-function': [   # |o| with ✥ = Direct Function (pm3)
+        Boot(f's1 wait wait {PM_PADLV} s1 wait wait lvkey wait {PICTURE_MODE} s1 wait wait poweroff',
+             expect=[PM_LINE(1, 1, 1)]),
+    ],
+    'picture-mode-button-keys-reach-picture-mode': [   # as from the panel (om-emu: the same frame): one step right
+        Boot(f's1 wait wait {PM_DELETE} s1 wait wait delete wait right wait menu wait wait '     # from COLOR 1
+             's1 wait wait poweroff', expect=[PM_LINE(1, 1, 1), r'^picture: name="COLOR 2" ']),
+    ],
+    'picture-mode-button-ok-still-opens-the-panel': [  # behaviour left alone: OK after the button opens the panel
+        Boot(f's1 wait wait {PM_DELETE} s1 wait wait delete wait s1 wait wait ok wait {PANEL} s1 wait wait poweroff',
+             expect=[PM_LINE(1, 1, 1)]),
+    ],
+    'picture-mode-button-arrow-not-assigned-left-alone': [   # pm5: ▼ as stock (not set to it): nothing of ours. An
+        # arrow set to it needs the arrow pad on Direct Function, which om-emu's menu does not store (sid 158 reads
+        # 1): an arrow that opens Picture Mode is camera-only
+        Boot('s1 wait wait s1 wait wait down wait wait s1 wait wait poweroff', expect=[PM_LINE(0, 0, 0)]),
+    ],
+    'picture-mode-button-not-assigned': [           # behaviour left alone: no button set to it, OK opens the panel
+        Boot(f's1 wait wait delete wait {SHOOTING} ok wait {PANEL} s1 wait wait poweroff', expect=[PM_LINE(0, 0, 0)]),
+    ],
+    'dial-swap-not-assigned-leaves-the-dials': [    # behaviour left alone: Delete not set to it, dials as stock
+        Boot(f's1 wait wait delete wait hit:6108355a:a2={FRONT_POS1} main+1 wait expect:hit s1 wait wait poweroff',
+             expect=[r'^dial-swap: on=no presses=0 lever_ended=0 other_callers=0$']),
+    ],
+    # Lowest S/S on a dial (minss.s), in A (mode dial 1): LS_SET puts it on the rear dial (position 1). om-emu's rear
+    # dial: sub-1 = a step faster, sub+1 = slower. The log line: value (Auto or APEX Tv x 256), steps, on, off, shown,
+    # marked (screen updates with the dial's mark on the shutter speed).
+    'lowest-ss-faster-step-turns-it-on': [   # Auto -> the camera's own default speed, 1/250 (2048), shown lit
+        Boot(f'{LS_SET} sub-1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=2048 steps=1 turned_on=1 turned_off=0 shown=[1-9]\d* marked=[1-9]\d*$']),
+    ],
+    'lowest-ss-slower-step-at-auto-does-nothing': [   # Auto is the slow end: nothing changes, nothing shown
+        Boot(f'{LS_SET} sub+1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=Auto steps=1 turned_on=0 turned_off=0 shown=0 marked=[1-9]\d*$']),
+    ],
+    'lowest-ss-steps-in-thirds': [   # on, then two steps faster: 1/400 (2218)
+        Boot(f'{LS_SET} sub-1 wait sub-1 wait sub-1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=2218 steps=3 turned_on=1 turned_off=0 shown=']),
+    ],
+    'lowest-ss-past-60s-turns-it-off': [   # on at 1/250, 42 steps to 60", one more: Auto; two more: still Auto
+        Boot(f'{LS_SET} sub-1 wait' + ' sub+1' * 45 + ' wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=Auto steps=46 turned_on=1 turned_off=1 shown=']),
+    ],
+    'lowest-ss-stops-at-1-8000': [   # on at 1/250, 15 steps to 1/8000 (3328), five more: still 1/8000 (the camera's own end)
+        Boot(f'{LS_SET} sub-1 wait' + ' sub-1' * 20 + ' wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=3328 steps=21 turned_on=1 turned_off=0 shown=']),
+    ],
+    'lowest-ss-on-position-2-follows-dial-swap': [   # on the rear dial's position-2 box; a Dial Swap press brings it
+        Boot(f'{LS_SET2}{LS_DEL} delete wait sub-1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A,
+             expect=[r'^lowest-ss: value=2048 steps=1 turned_on=1 ', r'^dial-swap: on=yes presses=1 ']),
+    ],
+    'lowest-ss-on-position-2-not-without-the-swap': [   # the same without the press: the rear dial keeps position 1's job
+        Boot(f'{LS_SET2}{LS_DEL} sub-1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A,
+             expect=[r'^lowest-ss: value=Auto steps=0 turned_on=0 turned_off=0 shown=0 marked=0$',
+                     r'^dial-swap: on=no presses=0 ']),
+    ],
+    'lowest-ss-not-assigned-leaves-a-alone': [   # behaviour left alone: not chosen, the dials as stock
+        Boot('s1 wait wait sub-1 wait main+1 wait sub+1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A,
+             expect=[r'^lowest-ss: value=Auto steps=0 turned_on=0 turned_off=0 shown=0 marked=0$',
+                     r'^iso-limit: value=3328 steps=0 at_default=0 shown=0 marked=0$']),
+    ],
+    # ISO upper limit on a dial (minss.s lu_*), in A: LU_SET puts it on the rear dial (position 1). The camera's
+    # default limit is ISO 25600 (Sv 3328), its default ISO 200 (1536); sub-1 = a step up (mode 1), sub+1 = down.
+    # The log line: the limit (APEX Sv x 256), steps, steps stopped at the default, shown, marked.
+    'iso-limit-dial-step-up': [   # 25600 -> 32000 (3413), shown lit
+        Boot(f'{LU_SET} sub-1 wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^iso-limit: value=3413 steps=1 at_default=0 shown=[1-9]\d* marked=[1-9]\d*$']),
+    ],
+    'iso-limit-stops-at-the-default': [   # 21 steps down to ISO 200 (the default), 4 more: stopped there
+        Boot(f'{LU_SET}' + ' sub+1' * 25 + ' wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^iso-limit: value=1536 steps=25 at_default=4 ']),
+    ],
+    'iso-limit-stops-at-102400': [   # 6 steps up to 102400 (3840), 4 more: still 102400 (the camera's own end)
+        Boot(f'{LU_SET}' + ' sub-1' * 10 + ' wait s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^iso-limit: value=3840 steps=10 at_default=0 ']),
+    ],
+    'iso-limit-dial-marks-the-iso-at-rest': [   # on a dial, never turned: the ISO gets the mark, the limit not shown;
+        # the shutter speed left alone
+        Boot(f'{LU_SET} s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^iso-limit: value=3328 steps=0 at_default=0 shown=0 marked=[1-9]\d*$',
+            r'^lowest-ss: value=Auto steps=0 turned_on=0 turned_off=0 shown=0 marked=0$']),
+    ],
+    'lowest-ss-dial-marks-the-speed-at-rest': [   # on a dial, never turned: the metered speed gets the dial's mark
+        # (lit), the setting's value is not shown (owner, 2026-12-07: "so I know what function I am using")
+        Boot(f'{LS_SET} s1 wait wait poweroff', mode_dial=MODE_DIAL_A, expect=[
+            r'^lowest-ss: value=Auto steps=0 turned_on=0 turned_off=0 shown=0 marked=[1-9]\d*$']),
+    ],
+    # ... in the viewfinder at Styles 1 / 2 too (on the camera the speed and the ISO stayed white there): the camera's
+    # second updater fills both items again after ours, so it sent them without the mark at each update (level.s hz_h2).
+    'lowest-ss-dial-marks-the-speed-at-viewfinder-style-1': [   # at rest and after a step: never sent without the mark
+        Boot(f'{LS_SET}{LS_THEN_EVF_STYLE(1)}', mode_dial=MODE_DIAL_A),
+        Boot('s1 wait wait varbad:33:20:0 wait sub-1 wait wait wait expect:novarbad s1 wait wait poweroff',
+             mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),), watch=('hz_h2',), hits=second_updater_ran,
+             expect=[r'^lowest-ss: value=2048 steps=1 turned_on=1 turned_off=0 shown=[1-9]\d* marked=[1-9]\d*$']),
+    ],
+    # ... and the number: the minimum set (three steps: on, 1/320, 1/400) for 2 s, then the camera's own speed again.
+    # om-emu has no exposure: its speed is always 1/250 and its ISO 200, whatever the minimum or the limit (a camera
+    # would not go slower than the minimum while Auto ISO has room). Read right after the steps: with a watch on,
+    # om-emu's microsecond clock runs ahead and the 2 s can end within one `wait`.
+    'lowest-ss-value-shown-at-viewfinder-style-1': [
+        Boot(f'{LS_SET}{LS_THEN_EVF_STYLE(1)}', mode_dial=MODE_DIAL_A),
+        Boot(f's1 wait wait {SPEED_SHOWN(25000)} sub-1 sub-1 sub-1 {SPEED_SHOWN(40000)} wait wait wait '
+             f'{SPEED_SHOWN(25000)} s1 wait wait poweroff', mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),),
+             watch=('hz_h2',), hits=second_updater_ran),
+    ],
+    'lowest-ss-dial-marks-the-speed-at-viewfinder-style-2': [
+        Boot(f'{LS_SET}{LS_THEN_EVF_STYLE(2)}', mode_dial=MODE_DIAL_A),
+        Boot('s1 wait wait varbad:33:20:0 wait sub-1 wait wait wait expect:novarbad s1 wait wait poweroff',
+             mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),), watch=('hz_h2',), hits=second_updater_ran),
+    ],
+    'iso-limit-dial-marks-the-iso-at-viewfinder-style-1': [
+        Boot(f'{LU_SET}{LS_THEN_EVF_STYLE(1)}', mode_dial=MODE_DIAL_A),
+        Boot('s1 wait wait varbad:38:407:0 wait sub-1 wait wait wait expect:novarbad s1 wait wait poweroff',
+             mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),), watch=('hz_h2',), hits=second_updater_ran,
+             expect=[r'^iso-limit: value=3413 steps=1 at_default=0 shown=[1-9]\d* marked=[1-9]\d*$']),
+    ],
+    # ... and the number: the limit set (three steps: ISO 51200) for 2 s, then the camera's own ISO (om-emu's 200) again
+    'iso-limit-value-shown-at-viewfinder-style-1': [
+        Boot(f'{LU_SET}{LS_THEN_EVF_STYLE(1)}', mode_dial=MODE_DIAL_A),
+        Boot(f's1 wait wait {ISO_SHOWN(200)} sub-1 sub-1 sub-1 {ISO_SHOWN(51200)} wait wait wait {ISO_SHOWN(200)} '
+             's1 wait wait poweroff', mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),), watch=('hz_h2',),
+             hits=second_updater_ran),
+    ],
+    'iso-limit-dial-leaves-the-speed-at-viewfinder-style-1': [   # behaviour left alone: no dial on the speed, no mark
+        Boot(f'{LU_SET}{LS_THEN_EVF_STYLE(1)}', mode_dial=MODE_DIAL_A),
+        Boot('s1 wait wait varbad:33:20:1 wait sub-1 wait wait wait expect:novarbad s1 wait wait poweroff',
+             mode_dial=MODE_DIAL_A, env=(('DEVICE', 'evf'),), watch=('hz_h2',), hits=second_updater_ran),
+    ],
     'films-from-camera-memory': [
-        Boot('s1 wait wait poweroff', expect=[r'^Films: from the card']),
+        Boot('s1 wait wait poweroff', expect=[r'^films: from="the card']),
         Boot('s1 wait wait poweroff', expect=[
-            r'^Films: .*; films block in camera memory at power-on: valid',
-            r'^Films: from the camera',
-        ], reject=[r'^Films: from the card']),
+            r'^films: .* camera_block=valid ',
+            r'^films: from="the camera"',
+        ], reject=[r'^films: from="the card']),
     ],
     'film-kept-with-half-press-after-pick': [
         Boot('s1 wait wait poweroff'),
@@ -895,9 +2237,32 @@ TESTS = {
         Boot(BOOT1_ASSIGN_C1),
         Boot(LIVE_TURN_C1_TO_B, expect=[P_FILM_LINE], mode_dial=MODE_DIAL_C1),
     ],
+    # #116: C5 brings back its own film after a live turn to C4 and back (and C4 its own after a turn from C5).
+    'c5-keeps-its-film-after-a-turn-to-c4': [
+        Boot(BOOT1_ASSIGN_C5_C4),
+        Boot(C5_TO_C4_TO_C5, expect=[GROUP_C5_LINE, C5_FILM_LINE], mode_dial=MODE_DIAL_C5),
+        Boot(C5_TO_C4, expect=[C4_FILM_LINE], mode_dial=MODE_DIAL_C5),
+    ],
+    # #116: C5's Save Settings: Hold is followed (setting 2176): a film picked on C5 stays after a turn to C4 and back.
+    'c5-hold-keeps-a-film-picked-there': [
+        Boot(BOOT1_C5_HOLD),   # (the log's Save Settings column fills by the 16th event: not checked here)
+        Boot(C5_HOLD_PICKS, expect=[GROUP_C5_LINE, C5_FILM_LINE], mode_dial=MODE_DIAL_C5),
+    ],
     'live-dial-turn-holds-the-label': [
         Boot(BOOT1_ASSIGN_C1),
         Boot(LIVE_TURN_HOLDS_THE_LABEL, expect=[P_FILM_LINE], mode_dial=MODE_DIAL_M),
+    ],
+    # #173: C1 saved on stock firmware: after a power-on in C1 its film is put back once the camera has recalled C1
+    'stock-custom-mode-film-put-back-after-power-on': [
+        Boot(f'{C1_STOCK_ASSIGN}s1 wait wait {PICK_FILM_1} s1 wait wait expect:val:928=-1 '
+             f'{POWER_ON_IN_C1_CAMERA_ORDER} expect:val:928=-1 expect:val:933=0 expect:mem:{{lv_hold}}=00 poweroff',
+             expect=[GROUP_C1_LINE, r'^group: name=C1 save=Reset films="not assigned" ']),
+    ],
+    # #174: C1 saved on stock firmware with its own WB: a turn to C1 puts the film's own WB back
+    'stock-custom-mode-film-keeps-its-wb-after-a-turn': [
+        Boot(f'{C1_STOCK_ASSIGN_SUNNY}s1 wait wait {PICK_FILM_1} s1 wait wait mode:{MODE_DIAL_C1} wait wait wait '
+             f's1 wait wait expect:mem:{WB_STORE}=00000000 {PICK_NEXT_FILM} s1 wait wait {PICK_FILM_BEFORE} '
+             's1 wait wait poweroff', expect=[GROUP_C1_LINE, NO_FILM_CHANGES, WB_LINE('Auto')]),
     ],
     # #86: set B taken in P, then a turn to C1 (assigned on the first set, Save Settings: Reset): C1's film is made from
     # set B's, no '*'; the next power-on's turn makes it again (the camera brings C1's own settings back each time).
@@ -919,15 +2284,24 @@ TESTS = {
         Boot(BOOT1_ASSIGN_C1),
         Boot('wait wait s1 wait wait s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_B'},
              photo_switch=PHOTO_SWITCH_VIDEO),
-        Boot(NEW_SET_IN_C1, expect=[GROUP_C1_LINE, NO_FILM_CHANGES, r'^New film sets taken this power-on: 0, '
-                                    r'films changed in the last 0 of 20, COLORs made from the new films 3, ']),
+        Boot(NEW_SET_IN_C1, expect=[GROUP_C1_LINE, NO_FILM_CHANGES, r'^new-films: sets=0 films_changed=0 colors_made=3 ']),
+    ],
+    # Owner, 2026-12-01 ("lets change the rule"): swapping cards swaps films. Set B, then set ONE, then set B again:
+    # B is taken again (before: ignored, it was in the ring of the last 16 sets); the same card once more takes nothing.
+    'card-swap-takes-a-set-seen-before': [
+        Boot(BOOT1_ASSIGN_C1),
+        Boot('wait wait s1 wait wait poweroff', expect=[NEW_SET_LINE(20)], card={'LOOKS.BIN': 'LOOKS_B'}),
+        Boot('wait wait s1 wait wait poweroff', expect=[r'^new-films: sets=1 '],
+             card={'LOOKS.BIN': 'LOOKS_ONE'}),
+        Boot('wait wait s1 wait wait poweroff', expect=[r'^new-films: sets=1 '],
+             card={'LOOKS.BIN': 'LOOKS_B'}),
+        Boot('wait wait s1 wait wait poweroff', expect=[r'^new-films: sets=0 ']),
     ],
     # #86, what stays: a set that changes only films 19 and 20 leaves FILM 2 on COLOR 1 with its Contrast change.
     'new-film-set-keeps-changes-to-films-it-left': [
         Boot(CONTRAST_ON_FILM_2, expect=[FILM_2_LINE]),   # (the log asks one COLOR again per write: its '*' comes later)
         Boot('wait wait s1 wait wait s1 wait wait poweroff',
-             expect=[FILM_2_LINE, FILM_2_CHANGED, r'^New film sets taken this power-on: 1, films changed in the last 2 of 20, '
-                                     r'COLORs made from the new films 0'],
+             expect=[FILM_2_LINE, FILM_2_CHANGED, r'^new-films: sets=1 films_changed=2 colors_made=0 '],
              card={'LOOKS.BIN': 'LOOKS_ONE'}),
     ],
     # #88: picking a film sets its WB mode and Kelvin in the camera (v0.28 film WB; kept as it was).
@@ -959,7 +2333,7 @@ TESTS = {
         Boot(f's1 wait wait {PICK_FILM_1} {WB_SCREEN_A_PLUS_1} expect:p:{SLOT1_AB}=04 expect:val:{CWB_AB}=0 '
              f'{PANEL_TO_PICTURE_MODE} right wait ok wait wait expect:p:{SLOT1_GM}=04 expect:p:{SLOT1_AB}=00 '
              f'{PICK_FILM_BEFORE} expect:p:{SLOT1_AB}=04 expect:val:{CWB_AB}=0 s1 wait wait poweroff',
-             expect=[r'^Picture mode: COLOR 1, FILM 1\b', r'^Films with changes \(a \* in the camera\): 1$'],
+             expect=[r'^picture: name="COLOR 1, FILM 1\b', r'^films-changed: films="1"$'],
              card={'LOOKS.BIN': 'LOOKS_WB'}),
     ],
     # #88: Picture Mode's WB Compensation row shows a change made in the super control panel at once (no half-press
@@ -996,7 +2370,7 @@ TESTS = {
              f'expect:last:{{fw_gv}}:0=none expect:val:{AUTO_AB}=1 expect:p:{SLOT1_AB}=fc {TO_COLOR} ok wait wait '
              f'{WB_SCREEN_A_PLUS_1} expect:last:{{fw_gv}}:0=-4 expect:val:{AUTO_AB}=1 expect:p:{SLOT1_AB}=fd '
              f'{TO_STANDARD} expect:val:{AUTO_AB}=1 s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_WB'},
-             expect=[r'^Films with changes \(a \* in the camera\): 3$']),
+             expect=[r'^films-changed: films="3"$']),
     ],
     # The camera modes' own shift (A1) is never touched by films: through a turn to COLOR, the Picture Mode list past
     # FILM 1 (Custom WB A3 M2) to FILM 3 (B5), half-presses, a power-off on the film and the turn back.
@@ -1011,7 +2385,58 @@ TESTS = {
     # film reads and writes it (.ext15).
     'film-wb-code-waits-for-the-first-look': [
         Boot(f'wait wait s1 wait wait {PICK_FILM_1} {WB_SCREEN_A_PLUS_1} {HP} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'},
-             watch=('cm_go', 'fw_gv', 'fw_sv', 'fw_ued'), hits=film_wb_code_waits_for_the_first_look),
+             watch=('cm_go', 'fw_gv', 'fw_sv', 'fw_dif', 'fw_ued'), hits=film_wb_code_waits_for_the_first_look),
+    ],
+    # #208: the WB '*' on a film means changed. FILM 3 (Auto, B5) as built: none on the panel and in the WB menu, its B5
+    # still given to the menu (fw_gv). One step to A: on Auto only, the mode in use. One step back: none.
+    'wb-star-on-a-film-only-while-its-shift-is-changed': [
+        Boot(f's1 wait wait {PICK_FILM_3} {PANEL} {NO_INK(WB_PANEL_STAR)} last:{{fw_gv}} '
+             f'{TO_WB_MENU} expect:last:{{fw_gv}}:0=-5 {WB_MENU_NO_STAR} {STEP_A} expect:p:{SLOT1_AB}=fc '
+             f'{PANEL} {INK(WB_PANEL_STAR)} {WB_MENU_AGAIN} {WB_MENU_AUTO_STAR} {STEP_B} '
+             f'expect:p:{SLOT1_AB}=fb {PANEL} {NO_INK(WB_PANEL_STAR)} {WB_MENU_AGAIN} '
+             f'{WB_MENU_NO_STAR} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+    ],
+    # #208: G-M alone counts, on the mode in use whatever its place in the list: FILM 2 (Shade, G4) none, at G5 on Shade only.
+    'wb-star-for-a-g-m-change-on-the-mode-in-use': [
+        Boot(f's1 wait wait {PICK_FILM_1} {PICK_NEXT_FILM} {PANEL} {TO_WB_MENU} {WB_MENU_NO_STAR} {SHADE_STEP_G} '
+             f'expect:p:{SLOT1_GM}=05 expect:p:{SLOT1_AB}=00 {PANEL} {WB_MENU_AGAIN} {INK(WB_ROW_STAR, WB_LIST_STARS[2])} '
+             f'{NO_INK(*WB_LIST_STARS[:2], *WB_LIST_STARS[3:])} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+    ],
+    # #208: a COLOR without a film compares with 0: none, then A1 on Auto only.
+    'wb-star-on-a-color-without-a-film': [
+        Boot(f's1 wait wait {PANEL} {NO_INK(WB_PANEL_STAR)} {TO_WB_MENU} {WB_MENU_NO_STAR} {STEP_A} '
+             f'{PANEL} {INK(WB_PANEL_STAR)} {WB_MENU_AGAIN} {WB_MENU_AUTO_STAR} poweroff'),
+    ],
+    # #208: the shooting screen's WB Auto, which the screen shows for one drawing after a pick, so one check each:
+    # no '*' on an unchanged film though the camera's own shift is A1, one on the film changed by a step.
+    'wb-star-on-the-shooting-screen': [
+        Boot(f'{STANDARD_OWN_A1} {TO_COLOR} {PAGE_TO_FILM_3} {NO_INK(WB_LIVE_STAR)} {PANEL} '
+             f'{TO_WB_MENU} {STEP_A} {INK(WB_LIVE_STAR)} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+    ],
+    # #208: films from camera memory at the power-on, FILM 3 changed by a step before any half-press: the '*' is on the
+    # shooting screen and the panel at once (camera, 2026-12-21, flashed build: none). The log names the shifts and the answer.
+    'wb-star-before-the-first-half-press': [
+        Boot(f's1 wait wait {PICK_FILM_3} {HP} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+        Boot(f'wait wait wait {PANEL} {NO_INK(WB_PANEL_STAR)} {TO_WB_MENU} {STEP_A} {INK(WB_LIVE_STAR)} {PANEL} '
+             f'{INK(WB_PANEL_STAR)} {HP} poweroff',
+             expect=[r'^wb-star: set="A-B -4, G-M 0" film="A-B -5, G-M 0" changed=yes on_screen="yes"$']),
+    ],
+    # #208: the camera's own A1 gives an unchanged film no '*' on the panel; on the camera's own picture mode it shows
+    # there and, in the WB menu, on Auto only, as on stock firmware.
+    'wb-star-of-the-camera-modes-not-on-a-film': [
+        Boot(f'{STANDARD_OWN_A1} {TO_COLOR} {PAGE_TO_FILM_3} {PANEL} {NO_INK(WB_PANEL_STAR)} menu wait wait '
+             f'{TO_STANDARD} {PANEL} {INK(WB_PANEL_STAR)} {TO_WB_MENU} {WB_MENU_AUTO_STAR} poweroff',
+             card={'LOOKS.BIN': 'LOOKS_WB'}),
+    ],
+    # #208: Natural straight after films with a shift, its own shifts 0: none.
+    'wb-star-none-on-natural-after-films': [
+        Boot(f's1 wait wait {PICK_FILM_3} {TO_STANDARD} {PANEL} {NO_INK(WB_PANEL_STAR)} '
+             f'{TO_WB_MENU} {WB_MENU_NO_STAR} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+    ],
+    # #208: in video the panel keeps the camera's own '*' (its own A1), with an unchanged film on COLOR 1.
+    'wb-star-on-the-video-panel-as-stock': [
+        Boot(f'{STANDARD_OWN_A1} {TO_COLOR} {PAGE_TO_FILM_3} {HP} poweroff', card={'LOOKS.BIN': 'LOOKS_WB'}),
+        Boot(f'wait wait s1 wait wait {PANEL} {INK(WB_PANEL_STAR)} poweroff', photo_switch=PHOTO_SWITCH_VIDEO),
     ],
     # borders: the Border row steps -5..+5 (2026-11-18: - black, + white; right / left, no step past either end) into
     # COLOR 1's slot +50, and the value is kept over a power-off (saved at the half-press).
@@ -1031,12 +2456,210 @@ TESTS = {
     'border-dial-steps-as-contrast': [Boot(DIAL_AS_CONTRAST)],
     # dial direction: the rear and front dials step Glow, Halation, Split Tone Balance and Film Grain as Contrast.
     'glow-dial-steps-as-contrast': [Boot(GLOW_DIAL)],
-    'halation-dial-steps-as-contrast': [Boot(HALATION_DIAL)],
-    'tone-balance-dial-steps-as-contrast': [Boot(BALANCE_DIAL)],
-    'grain-dial-steps-as-contrast': [Boot(GRAIN_DIAL, expect=[GRAIN_1_MEDIUM])],
+    'corrections-page-vignette-and-noise-filter': [Boot(CORRECTIONS_PAGE)],
+    'corrections-page-reads-its-colour': [Boot(CORRECTIONS_COLOR_2)],
+    'glow-page-one-slider': [Boot(GLOW_PAGE)],
+    'row-pages-on-the-camera-slider-band': [Boot(ROW_BAND)],
+    'row-pages-paint-their-own-band': [Boot(OWN_BAND)],
+    'row-page-title-drawn-by-the-camera': [Boot(CAM_TITLE)],
+    'row-pages-band-edge-to-edge': [Boot(EDGE_BAND)],
+    'row-page-title-and-note-at-the-camera-place': [Boot(CAM_PLACE)],
+    'bar-hints-drawn-by-the-camera': [Boot(CAM_HINT)],
+    'glow-page-has-no-live-view-note': [Boot(GLOW_NO_NOTE)],
+    'row-pages-rows-fill-the-band': [Boot(ROWS_FILL)],
+    'channel-swap-cell-as-the-camera-cells': [Boot(SWAP_CELL)],
+    'row-page-notes-small': [Boot(SMALL_NOTE)],
+    'curve-page-titles-over-the-key': [Boot(CURVE_TITLE_LEFT)],
+    'glow-page-as-contrast': [Boot(GLOW_CONTRAST)],
+    'slider-knob-as-the-cameras': [Boot(KNOB_AS_CAMERA)],
+    'slider-end-knob-on-line-end': [Boot(SLIDER_ENDS)],
+    'row-page-dial-signs-the-cameras-pictures': [Boot(ROW_DIAL_SIGNS)],
+    'glow-title-sign-and-plus-minus-zero': [Boot(GLOW_TITLE)],
+    'corrections-vignette-clear-of-the-bottom': [Boot(VIGNETTE_CLEAR)],
+    'row-pages-text-centred-on-the-bars': [Boot(ROWS_ON_BARS)],
+    'curve-page-keys-at-the-left': [Boot(KEYS_LEFT)],
+    'choice-page-title-box-kept': [Boot(TITLE_BOX_KEPT)],
+    'halation-dial-steps-as-contrast': [Boot(HALATION_DIAL, expect=[RADIUS_LINE('Tight')])],
+    'split-tone-balance-dial-steps-as-contrast': [Boot(BALANCE_DIAL)],
+    'grain-dial-steps-as-contrast': [Boot(GRAIN_DIAL, expect=[GRAIN_LINE('1 Fine')])],
+    # #127 band: Border +3 paints the picture's outer 26 px white on the shooting screen, -3 black with a gray outer edge.
+    'border-band-white-at-plus': [Boot(f's1 wait wait {BAND_OFF} {BORDER_TO_3} {BAND_WHITE} poweroff')],
+    # The shipped frame line (layer 1, index 125) at the band's inner edge is painted clear while the band shows.
+    'border-band-hides-the-thin-line': [Boot(f's1 wait wait {BORDER_TO_3} {BAND_NO_THIN_LINE} poweroff')],
+    # The thirds lines divide the picture inside the band (76..824, 26..574 at Border 3): x 324 / 575, y 207 / 391. They
+    # end at the band: it is solid where a line crossed it (x 60 / 840, y 10). The thin line stays hidden.
+    'border-band-grid-lines-scaled-into-the-band': [
+        Boot(f's1 wait wait {BORDER_TO_3} {GRID_THIRDS} expect:pxy:324,300,20,32 expect:pxy:450,207,20,32 '
+             f'expect:pxy:60,207,200,255 expect:pxy:840,207,200,255 expect:pxy:324,10,200,255 {BAND_NO_THIN_LINE} poweroff')],
+    'border-band-black-at-minus': [Boot(f's1 wait wait {BORDER_TO_M3} {BAND_BLACK} poweroff')],
+    'border-band-black-outline': [Boot(f's1 wait wait {BORDER_TO_M3} {BAND_OUTLINE} poweroff')],
+    # The band covers the picture's last column (x1) as it does its last row: the camera's edge line sits on x1, so
+    # the right outline showed 2 px plus the line beside it, the left 1 px plus the line on it (rear 4:3: x 850)
+    'border-band-covers-the-last-column': [Boot(f's1 wait wait {BORDER_TO_M3} expect:pxy:850,300,50,115 poweroff')],
+    'border-band-black-no-inner-line': [Boot(f's1 wait wait {BORDER_TO_M3} {BAND_NO_INNER} poweroff')],
+    'border-band-off-at-0': [Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} {BORDER_TO_0} {BAND_OFF} poweroff')],
+    # thirds shown: the grid's value is stock again at Border 0, so the line lookup finds its record and the band's
+    # rebuild never ran (the old black band stayed, camera 2026-12-10)
+    'border-band-off-at-0-with-a-grid': [
+        Boot(f's1 wait wait {GRID_THIRDS} {BORDER_TO_M3} {BAND_BLACK} {BORDER_FROM_M3} {BAND_OFF} poweroff')],
+    'border-band-waits-for-the-first-half-press': [
+        Boot(f's1 wait wait {BORDER_TO_3} poweroff'),
+        Boot(f'wait wait {BAND_OFF} s1 wait wait {BAND_WHITE} poweroff'),
+    ],
+    'border-band-not-in-video': [
+        Boot(f's1 wait wait {BORDER_TO_3} poweroff'),
+        Boot(f'wait wait s1 wait wait {BAND_OFF_VIDEO} poweroff', photo_switch=PHOTO_SWITCH_VIDEO),
+    ],
+    # #207: no band on a screen without the live picture. The rear super control panel (the |o| button) is
+    # open at live view's own GUI state, and its left grid line drew the band over it.
+    'border-band-not-on-the-rear-control-panel': [
+        Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} {REAR_PANEL_ON} {BAND_AREA_DARK} poweroff')],
+    'border-band-back-after-the-rear-control-panel': [
+        Boot(f's1 wait wait {BORDER_TO_3} {REAR_PANEL_ON} {BAND_AREA_DARK} {REAR_PANEL_OFF} {BAND_WHITE} poweroff')],
+    # The reported screen (camera 2026-12-18: a pink band, the menu color's index 6).
+    # No power-off: om-emu's does not end from here, with the Wi-Fi request unanswered.
+    'border-band-not-on-device-connection': [
+        Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} {TAP_DEVICE_CONNECTION} {BAND_AREA_DARK}')],
+    # The first-time page of the same icon, at its own GUI state. The band was never on it: a guard.
+    'border-band-not-on-connection-setup': [
+        Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} {TAP_WIFI} {BAND_AREA_DARK} menu wait wait {BAND_WHITE} poweroff')],
+    'border-band-not-on-playback': [
+        Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} play wait wait {BAND_AREA_DARK} play wait wait {BAND_WHITE} poweroff')],
+    # The live-view strip of direct settings keeps the band (GUI state 0x0405, panel 491).
+    'border-band-on-the-direct-settings': [
+        Boot(f's1 wait wait {BORDER_TO_3} right wait expect:gui:ID_ST_MENU_DIRECT {BAND_WHITE} poweroff')],
+    # the bottom info bar's glyphs stay on top of the band: a bright and a black glyph pixel keep their luma at +3.
+    'border-band-under-the-overlay': [Boot(f's1 wait wait {BAND_GLYPHS} {BORDER_TO_3} {BAND_GLYPHS} poweroff')],
+    # #127 swatches: the Border row's slider ends in Shading's layout, a black box under '-' and a white one under '+';
+    # Shading keeps its own pictures after the Border row was open.
+    'border-swatch-minus-black': [Boot(f's1 wait wait {OPEN_BORDER} wait wait {SWATCH_MINUS} poweroff')],
+    'border-swatch-solid-over-the-band': [Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait wait expect:pxy:76,576,80,90 poweroff')],
+    'border-swatch-plus-white': [Boot(f's1 wait wait {OPEN_BORDER} wait wait {SWATCH_PLUS} poweroff')],
+    'no-swatch-on-other-rows': [
+        Boot(f's1 wait wait {OPEN_BORDER} wait wait menu wait wait s1 wait wait ok wait ok wait {PM_DOWN("Sharpness")} '
+             f'wait wait {NO_SWATCH} poweroff'),
+    ],
+    # #127 band on the COLOR / FILM page (the Border row open over live view): drawn at page open, redrawn per step.
+    'border-band-on-editor-page': [Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait {PAGE_BAND_3} poweroff')],
+    'border-band-on-profile-open': [
+        Boot(f's1 wait wait {BORDER_TO_3} ok wait ok wait wait {PAGE_BAND_TOP} down wait down wait {PAGE_BAND_TOP} poweroff')],
+    'border-band-not-on-the-menu': [
+        Boot(f's1 wait wait {BORDER_TO_3} ok wait ok wait wait {PAGE_BAND_3} menu wait wait expect:pxy:60,560,0,120 poweroff')],
+    'border-band-wider-step-clears-nothing': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait count:{{bz_both}}:* right wait {PAGE_BAND_4} expect:count:{{bz_both}}=1 poweroff')],
+    'border-band-wider-step-draws-only-the-strip': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait count:{{bz_cpu}}:32 right wait {PAGE_BAND_4} expect:count:{{bz_cpu}}=0 poweroff')],
+    # stock's full layer-0 clear on the page goes round the band, so the band never leaves the screen for a frame (at
+    # viewfinder Style 3 a press past -5 / +5 flickered, camera 2026-12-09; om-emu clears at page open). The clear's
+    # own call clears only inside the band (Border 3 on 3:2: the band 50,0 800 x 599, B 26), and the band is there.
+    'border-band-page-clear-goes-round-the-band': [
+        Boot(f's1 wait wait {BORDER_TO_3} hit:610f74e6:d0=76,d1=26,a1=749 {OPEN_BORDER} wait {PAGE_BAND_3} expect:hit poweroff')],
+    'border-band-redraws-on-step': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait {PAGE_NOT_4} right wait {PAGE_BAND_4} poweroff'),
+    ],
+    'border-band-editor-black-at-minus': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait' + ' left wait' * 6 + f' {PAGE_BLACK_3} poweroff'),
+    ],
+    'border-band-editor-off-at-0': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait' + ' left wait' * 3 + f' {PAGE_OFF} poweroff'),
+    ],
+    'border-band-film-page': [
+        Boot(f's1 wait wait {PICK_FILM_1} s1 wait wait {BORDER_TO_3} {OPEN_BORDER} wait {PAGE_BAND_3} poweroff'),
+    ],
     # border preview: the frame line is there at Border 3 and gone at Border 0 (and not there before the Border).
     'border-preview-on-at-3-off-at-0': [
         Boot(f's1 wait wait {BORDER_LINE_OFF} {BORDER_TO_3} {BORDER_LINE_ON} {BORDER_TO_0} {BORDER_LINE_OFF} poweroff'),
+    ],
+    # #127: after a power-off and the first half-press the band stays on: it once sat in one of layer 0's two
+    # alternating buffers and blinked (camera 2026-12-08).
+    'border-band-steady-after-power-on': [
+        Boot(f's1 wait wait {BORDER_TO_3} {BAND_WHITE} s1 wait wait poweroff'),
+        Boot(f'wait wait s1 wait wait' + f' wait expect:pxy:200,12,250,255 {BAND_WHITE}' * 8 + ' poweroff'),
+    ],
+    # #127: the viewfinder sets OSD1-3 to level 89 (VSC PLANC 0xb2, 70 %), which made the band see-through there
+    # (camera 2026-12-09). OSD1, the band's plane, keeps the full level (0x100); OSD2 / OSD3 keep the camera's.
+    # #127: the camera's other level write (0x6020dc80, at power-on and after playback) puts the setter's stored
+    # viewfinder level (89) on OSD1 too, past bz_osd1 (see-through after a power-on at the viewfinder, camera 2026-12-10)
+    'border-band-solid-in-the-viewfinder-after-playback': [
+        Boot(f's1 wait wait {OPEN_BORDER} menu wait wait play wait wait play wait wait s1 wait wait '
+             f'expect:mem:{EVF_OSD_PLANC:x}=00010000b2000000b2000000 poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    'border-band-solid-in-the-viewfinder': [
+        Boot(f's1 wait wait {OPEN_BORDER} menu wait wait s1 wait wait expect:mem:{EVF_OSD_PLANC:x}=00010000b2000000b2000000 '
+             'poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # hsl-swatches: the viewfinder's GUI is 100 px narrower than the rear screen's: the curve graph stays inside its page
+    # box (80 px left of the rear's), and the H/S/L and Split Tone hints stay clear of the left column (the shot
+    # is the 800 x 600 GUI x 1.28). Where CPU 1 puts the Color Mix wheel is checked on the camera only:
+    # om-emu does not draw it.
+    'graphs-and-bar-hints-in-the-viewfinder': [
+        Boot('s1 ok ok wait down wait expect:ink:586,568,602,584 expect:noink:990,140,1020,540 '
+             'down wait main+1 wait main+1 wait expect:noink:150,595,200,630 expect:ink:205,595,270,630 '
+             'down wait main+1 wait main+1 wait main+1 wait expect:noink:142,595,178,630 expect:ink:184,595,250,630 '
+             f'down wait expect:noink:975,220,1020,550 {MIX_DOTS(0, 0, 0, 0, 0, 0, 0)} poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # #127: at viewfinder Styles 1 / 2 OSD1 is not scaled as the grid's layer is, and the band sat 13 px inside the
+    # picture (camera 2026-12-09). 16:9 at Style 1: the picture is x 1..1022, y 59..633 (the stock frame line).
+    'border-band-viewfinder-style-1-at-the-edges': [
+        Boot(f's1 wait wait {BORDER_TO_3} {PICK_ASPECT(1)} poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} wait expect:pxy:4,300,200,255 expect:pxy:512,62,200,255 '
+             'expect:pxy:1019,300,200,255 expect:pxy:512,630,200,255 poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # Style 1, the eye moved from the rear screen to the viewfinder: the band moves out to the picture's edges; back on
+    # the rear screen it is where it was (the left band x 0..23).
+    'border-band-viewfinder-style-1-after-the-eye-moves': [
+        Boot(f's1 wait wait {BORDER_TO_3} {PICK_ASPECT(1)} poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} poweroff', env=(('DEVICE', 'evf'),)),
+        Boot('s1 wait wait eye wait wait expect:pxy:4,300,200,255 expect:pxy:1019,300,200,255 '
+             'tft wait wait expect:pxy:16,240,200,255 expect:pxy:24,240,0,20 poweroff'),
+    ],
+    # Style 1, the eye moved to the viewfinder: the grid's first line (x 364, rows 30..661) is at the viewfinder's
+    # place at once. It was at the rear screen's (x 368, rows 43..650) until the band's next draw, so the camera's later
+    # redraws of parts of the line showed it broken and offset (camera 2026-12-10).
+    'border-band-grid-lines-follow-the-eye-at-once': [
+        Boot(f's1 wait wait {GRID_THIRDS} {BORDER_TO_3} poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} poweroff', env=(('DEVICE', 'evf'),)),
+        Boot('s1 wait wait eye expect:mem:{bl_r}=6c011e006c019502 poweroff'),
+    ],
+    # Viewfinder Style 1, Border 5: the thirds grid's horizontal lines stop at the band's inner edge, not across it.
+    'border-band-viewfinder-style-1-grid-lines-stop-at-the-band': [
+        Boot(f's1 wait wait {GRID_THIRDS} {BORDER_TO_3} {OPEN_BORDER} right wait right wait expect:p:82=05 menu wait wait s1 wait wait poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} wait expect:pxy:80,232,200,255 expect:pxy:940,232,200,255 expect:pxy:80,460,200,255 expect:pxy:940,460,200,255 poweroff',
+             env=(('DEVICE', 'evf'),)),
+    ],
+    # Style 1 at 4:3, Border 5: the band is 50 px there (48 was the cap, camera 2026-12-09) and shows, x 62..958.
+    # It covers the picture's last rows, 690 and 691 (a 2 px gap under the band: camera 2026-12-10).
+    'border-band-viewfinder-style-1-border-5': [
+        Boot(f's1 wait wait {BORDER_TO_3} {OPEN_BORDER} right wait right wait expect:p:82=05 menu wait wait s1 wait wait poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} wait expect:pxy:70,300,200,255 expect:pxy:950,300,200,255 '
+             f'expect:pxy:512,690,200,255 expect:pxy:512,691,200,255 poweroff',
+             env=(('DEVICE', 'evf'),)),
+    ],
+    # The frame line's stand-in pixel (bz_nol) is band-coloured inside the band: as a clear pixel at the band's
+    # unwidened corner it left a see-through hole in the black band at Styles 1 / 2 (om-emu 2026-12-10, 4:3 x 62 y 13)
+    'border-band-viewfinder-style-1-no-hole-at-the-corner': [
+        Boot(f's1 wait wait {GRID_THIRDS} {BORDER_TO_M3} poweroff'),
+        Boot(f's1 wait wait {EVF_STYLE(1)} wait scene:on wait wait expect:pxy:62,13,0,5 expect:pxy:61,13,0,5 poweroff',
+             env=(('DEVICE', 'evf'),)),
+    ],
+    # #127: stock's full layer-0 clear in live view (the info bar shares layer 0 at Styles 1 / 2) puts the band back on
+    # itself (bz_lvt), not only at the next frame-line draw: on the camera the band sometimes stayed off after a
+    # power-on at the viewfinder. om-emu draws the frame line after each clear, so this checks the redraw runs.
+    'border-band-back-after-a-live-view-clear': [
+        Boot(f's1 wait wait {BORDER_TO_M3} {EVF_STYLE(1)} poweroff', env=(('DEVICE', 'evf'),)),
+        Boot(f's1 wait wait count:{{bz_lvt}}:* menu wait wait menu wait wait wait expect:count:{{bz_lvt}}=1 '
+             'expect:pxy:65,300,0,5 poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # A band at another rect than the one drawn last clears the last one first: after the eye moves, the band can draw
+    # once with the other display's rect (camera 2026-12-09; om-emu clears layer 0 there itself). A wider Border is
+    # another rect; the same band, drawn on, is not.
+    'border-band-clears-the-last-band-at-another-rect': [
+        Boot(f's1 wait wait {BORDER_TO_3} count:{{bz_swp}}:* {OPEN_BORDER} right wait menu wait wait s1 wait wait '
+             f'expect:count:{{bz_swp}}=2 count:{{bz_swp}}:* s1 wait wait expect:count:{{bz_swp}}=0 poweroff')],
+    # The same at Style 3 stays where it was: the left band x 0..24, the picture beside it.
+    'border-band-viewfinder-style-3-unchanged': [
+        Boot(f's1 wait wait {BORDER_TO_3} {PICK_ASPECT(1)} poweroff'),
+        Boot('s1 wait wait wait expect:pxy:10,300,200,255 expect:pxy:40,300,0,20 poweroff', env=(('DEVICE', 'evf'),)),
     ],
     # border preview: after a power-off the line waits for the first half-press (the start-up rule), then shows.
     'border-preview-waits-for-the-first-half-press': [
@@ -1049,6 +2672,21 @@ TESTS = {
         Boot(f'wait wait s1 wait wait {BORDER_LINE_OFF_VIDEO} poweroff', photo_switch=PHOTO_SWITCH_VIDEO),
     ],
     # screen info: unticking Shooting Mode on Information 1 saves the mask in M and the mode icon goes after the half-press.
+    # #114 fix114-2: a COLOR 1 / COLOR 3 tick left in ART BKT (from an older build) is cleared at the half-press, both
+    # its copies (35668 and the mirror 63521); the rows without a tick stay untouched.
+    'art-bkt-color-tick-cleared-at-half-press': [
+        Boot(f'wait wait poke:{ABKT_TICK(ABKT_COLOR1):x}=01000000 poke:{ABKT_TICK(ABKT_COLOR1 + 2):x}=01000000 '
+             f'poke:62959a43=01 poke:62959a45=01 s1 wait wait '
+             f'expect:mem:{ABKT_TICK(ABKT_COLOR1):x}={"00" * 16} '
+             f'expect:mem:62959a43=00000000 expect:mem:{ABKT_TICK(0x19c):x}=01000000 poweroff'),
+    ],
+    # #114 fix114-2: the ART BKT Setting list has no COLOR 1-4 rows: its 36th row (where COLOR 1 was) is Color Creator,
+    # and OK there ticks Color Creator, not a COLOR (beta3: COLOR 1).
+    'art-bkt-list-skips-color-profiles': [
+        Boot(f's1 wait wait {ABKT_LIST}' + ' down wait' * 35 + f' ok wait'
+             f' expect:mem:{ABKT_TICK(ABKT_CREATOR):x}=01000000 expect:mem:{ABKT_TICK(ABKT_COLOR1):x}=00000000'
+             f'{ABKT_OUT} poweroff'),
+    ],
     'screen-info-hides-a-ticked-off-item': [
         Boot(f's1 wait wait {SI_MODE_ON} {SI_HIDE_MODE} {SI_MASK1} s1 wait wait {SI_MODE_OFF} poweroff'),
     ],
@@ -1064,64 +2702,299 @@ TESTS = {
         Boot(f's1 wait wait {SI_METER_ON} {SI_EV_ON} {SI_HIDE_METER} expect:mem:6295c70c=00800000 s1 wait wait '
              f'{SI_METER_OFF} {SI_EV_ON} poweroff'),
     ],
+    # screen info rt1: Remaining Movie Time unticked hides the movie time left, and the shots left stay.
+    'screen-info-movie-time-row-keeps-shots-left': [
+        Boot(f's1 wait wait {SI_SHOTS_ON} {SI_TIME_ON} {SI_HIDE_MOVIE_TIME} expect:mem:6295c70c=00000200 s1 wait wait '
+             f'{SI_TIME_OFF} {SI_SHOTS_ON} poweroff'),
+    ],
+    # screen info rt1: Remaining Files unticked hides the shots left, and the movie time left stays.
+    'screen-info-remaining-files-keeps-movie-time': [
+        Boot(f's1 wait wait {SI_SHOTS_ON} {SI_TIME_ON} {SI_HIDE_FILES} expect:mem:6295c70c=00100000 s1 wait wait '
+             f'{SI_SHOTS_OFF} {SI_TIME_ON} poweroff'),
+    ],
     # screen info: video keeps its screen as it is (the movie mode icon stays with Shooting Mode unticked).
     'screen-info-not-in-video': [
         Boot(f's1 wait wait {SI_HIDE_MODE} {SI_MASK1} s1 wait wait poweroff'),
         Boot(f'wait wait s1 wait wait {SI_MODE_ON_VIDEO} poweroff', photo_switch=PHOTO_SWITCH_VIDEO),
     ],
-    # #83: XPan (Image Aspect 6) is saved as 16:9 with our tag, so the camera's settings never hold a crop; at the GUI's
-    # first state change, where v0.30's early load puts the films in, cr_el puts XPan back: Image Aspect is 6 before
-    # any half-press, and the half-press sets nothing more.
-    'crop-xpan-back-at-start-up': [
-        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} expect:mem:{{cr_on}}=01 s1 wait wait {CROP_ASPECT_IS(6)} poweroff',
-             expect=[CROP_LINE('43520006', AT_START_UP, 3, 6, 6, 6)]),
+    # crop built-in 1 (2026-12-17): the camera saves XPan (Image Aspect 6) as itself, in both of its copies in store M
+    # (until then: 16:9 + our tag, and the crop put back after start-up: #83, #105, xs1), and starts in it with its own
+    # settings load: 6 before any half-press, and after one.
+    'crop-xpan-saved-as-itself': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)], saved=CROP_SAVED(6)),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} expect:mem:62952b58=06 s1 wait wait {CROP_ASPECT_IS(6)} poweroff',
+             expect=[CROP_NOW(6)], saved=CROP_SAVED(6)),
     ],
-    # crop83-2 (owner's camera, crop83-1: "lasts through 1 power cycle"): several power cycles in a row, with and without a
-    # half-press: XPan is back at every start-up (boots 2..4), then 21:9 (boot 5) and 5:4 (boot 6, 5:4 not 4:3).
+    # crop83-2 / built-in 1: several power cycles in a row, with and without a half-press: XPan kept (boots 2..4), then
+    # 21:9 (boot 5) and 5:4 (boot 6, 5:4 not 4:3), each saved as itself.
     'crop-xpan-21-9-5-4-kept-over-power-cycles': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
         Boot(f'wait wait {CROP_ASPECT_IS(6)} poweroff'),
         Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait {CROP_ASPECT_IS(6)} poweroff'),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} poweroff'),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} {SCP_ASPECT(1)} {CROP_ASPECT_IS(7)} poweroff'),
-        Boot(f'wait wait {CROP_ASPECT_IS(7)} {SCP_ASPECT(-2)} {CROP_ASPECT_IS(5)} poweroff'),
-        Boot(f'wait wait {CROP_ASPECT_IS(5)} s1 wait wait {CROP_ASPECT_IS(5)} poweroff',
-             expect=[CROP_LINE('43520005', AT_START_UP, 1, 5, 5, 5)]),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} poweroff', saved=CROP_SAVED(6)),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} {SCP_ASPECT(1)} {CROP_ASPECT_IS(7)} poweroff', saved=CROP_SAVED(7)),
+        Boot(f'wait wait {CROP_ASPECT_IS(7)} {SCP_ASPECT(-2)} {CROP_ASPECT_IS(5)} poweroff', saved=CROP_SAVED(5)),
+        Boot(f'wait wait {CROP_ASPECT_IS(5)} s1 wait wait {CROP_ASPECT_IS(5)} poweroff', expect=[CROP_NOW(5)]),
     ],
-    # crop83-2: the camera's own start-up put the base back after the restore (crop83-1 on the camera: "then 3, set to 6,
-    # after 6, now 3"; om-emu's start-up is over before the restore, so the test does it): the shooting screen's next
-    # updates set XPan again, before any half-press.
-    'crop-kept-when-the-camera-puts-the-base-back': [
+    # #105 / xs1 (the owner's camera: XPan set, the shutter half-pressed while the camera starts -> 16:9 for the power-on):
+    # with the crop saved as itself there is nothing to put back, so a half-press as the first thing keeps XPan.
+    'crop-kept-after-a-half-press-at-start-up': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} {CROP_BASE_BACK} wait wait wait {CROP_ASPECT_IS(6)} s1 wait wait '
-             f'{CROP_ASPECT_IS(6)} poweroff', expect=[CROP_SET_AGAIN(1)]),
+        Boot(f's1 wait wait {CROP_ASPECT_IS(6)} s1 wait wait {CROP_ASPECT_IS(6)} poweroff', expect=[CROP_NOW(6)],
+             saved=CROP_SAVED(6)),
     ],
-    # crop83-2: a ratio the user picks after the start-up restore stays, even the crop's base (16:9 from XPan).
+    # #105: a custom mode keeps its own ratio: C1 assigned with 16:9, XPan picked in P; a live turn to C1 gives C1's 16:9,
+    # and P keeps XPan.
+    'crop-custom-mode-ratio-kept-after-start-up': [
+        Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait {CROP_ASPECT_IS(3)} {ASSIGN_C1} {SCP_ASPECT(5)} '
+             f'{CROP_ASPECT_IS(6)} s1 wait wait poweroff'),
+        Boot(f's1 wait wait {CROP_ASPECT_IS(6)} {live_turn(MODE_DIAL_C1)} {CROP_ASPECT_IS(3)} wait wait wait wait wait '
+             f'{CROP_ASPECT_IS(3)} s1 wait wait {CROP_ASPECT_IS(3)} poweroff'),
+    ],
+    # crop built-in 1: a custom mode can hold a crop, as one of the camera's own ratios: XPan picked, C1 assigned with it;
+    # started on C1, the camera is in XPan.
+    'crop-custom-mode-keeps-a-crop': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {CROP_ASPECT_IS(6)} {ASSIGN_C1} s1 wait wait poweroff'),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait {CROP_ASPECT_IS(6)} poweroff', mode_dial=MODE_DIAL_C1),
+    ],
+    # crop built-in, SD card build (crop.s cr_sdr): after a start without our code the card code sets the crop again
+    # once; a full firmware start (cr_sdl 0: only CADUCEUS.BIN's word table sets it) leaves it alone: XPan saved, the
+    # full build started, nothing set again, decided "full firmware" (2) at Image Aspect 6, the crop kept. (The SD
+    # start itself: sdcard41_test.py.)
+    'crop-full-start-not-set-again': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
+        Boot(f'wait wait s1 wait wait expect:mem:{{cr_sdw}}=02 expect:mem:{{cr_sda}}=06 expect:mem:{{cr_sdn}}=00000000 {CROP_ASPECT_IS(6)} '
+             f'poweroff', expect=[CROP_NOW(6)]),
+    ],
+    # crop83-2: a ratio the user picks from a crop stays, even the crop's base (16:9 from XPan), and is saved as it is.
     'crop-user-pick-after-start-up-kept': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
         Boot(f'wait wait {CROP_ASPECT_IS(6)} {SCP_ASPECT(-5)} {CROP_ASPECT_IS(3)} wait wait wait {CROP_ASPECT_IS(3)} '
-             f's1 wait wait {CROP_ASPECT_IS(3)} poweroff', expect=[CROP_SET_AGAIN(0), CROP_NOW(3)]),
+             f's1 wait wait {CROP_ASPECT_IS(3)} poweroff', expect=[CROP_NOW(3)], saved=CROP_SAVED(3)),
     ],
-    # crop round 7b: the two store-write hooks sit in section 1 and their code in section 6, which is copied later while
-    # the camera starts: they wait for the camera's own ready bit for section 6 (0xa32de58c bit 5). With it cleared
-    # (bits for sections 1..5 left), a power-off saves Image Aspect as it is (XPan, 6): no base ratio, no tag.
-    'crop-save-waits-for-section-6': [
-        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poke:a32de58c=1f poweroff', expect=[CROP_NOW(6)]),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} poweroff'),
+    # crop built-in 1: switched on in video with XPan saved (the movie side has its own ratio rules, which know no crop):
+    # no fault, and the stills ratio is still XPan when the camera comes back to photo. om-emu sets the switch only after
+    # its start-up, so this is the switch's later path, not a cold start in video (camera-only).
+    'crop-saved-crop-through-video': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
+        Boot('wait wait wait wait poweroff', photo_switch=PHOTO_SWITCH_VIDEO, saved=CROP_SAVED(6)),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait {CROP_ASPECT_IS(6)} poweroff', expect=[CROP_NOW(6)]),
     ],
-    # crop modes: a stock ratio (16:9) is saved as it is, with no tag, and nothing is set at the first half-press.
+    # crop modes: a stock ratio (16:9) is saved as it is and nothing is set at the first half-press.
     'crop-stock-ratio-left-alone': [
-        Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait poweroff', expect=[CROP_NOW(3)]),
-        Boot('wait wait s1 wait wait poweroff', expect=[CROP_LINE('00000000', AT_START_UP, 0, 0, 0, 3)]),
+        Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait poweroff', expect=[CROP_NOW(3)], saved=CROP_SAVED(3)),
+        Boot(f'wait wait {CROP_ASPECT_IS(3)} s1 wait wait poweroff', expect=[CROP_NOW(3)]),
     ],
     # crop round 2: the live view display set-up's picture area (rear screen, id 6 = XPan: 900 x 332) and the AF point
-    # grid (id 6: 16:9's 39 x 19) have rows for the crops. om-emu does not run that code, so this checks the tables.
+    # grid have rows for the crops: XPan / 21:9 take 16:9's grids (39 x 19, coarse 19 x 9), 5:4 takes 4:3's (39 x 27,
+    # coarse 19 x 13). Since cb7 the AF module is given the base's ratio and does not read these rows; the crops' own
+    # windows: crop-af-points-kept-to-the-strip.
     'crop-xpan-display-area-and-af-grid': [
-        Boot('s1 wait wait expect:mem:602ed136=84034c01 expect:mem:60a3cd36=27001300 poweroff'),
+        Boot('s1 wait wait expect:mem:602ed136=84034c01 expect:mem:60a3cd32=27001b00 expect:mem:60a3cd36=27001300 '
+             'expect:mem:60a3cd3a=27001300 expect:mem:60a3cd5e=13000d00 expect:mem:60a3cd62=13000900 '
+             'expect:mem:60a3cd66=13000900 poweroff'),
     ],
     # crop round 2: at XPan the thirds sit in the strip (rear screen: 16:9 picture y 47..552, XPan strip y 134..465):
     # a vertical line at x 300 inside the strip, none above it; a horizontal one at y 243 (the strip's first third).
+    # #104 framing lines: Displayed Grid > Cross (the 8th row, after the camera's seven). Rear screen 900 x 600, 4:3:
+    # a 2-px line at x 449..450 over the whole height and at y 299..300 over the picture (x 50..850); no thirds line at
+    # x 316. At XPan (16:9's 0..899, the thirds at 300 / 600) the vertical line is at x 449..450 too (framing-lines-1:
+    # 448..449, the owner saw it off to the left) and stays in the strip (y 134..465): drawn at y 200, not at y 100.
+    'grid-cross-centre-lines': [
+        Boot(f's1 wait wait {GRID_PICK(7)} expect:pxdiff:450,200,470,200 expect:pxdiff:200,300,200,320 '
+             f'expect:pxsame:316,200,330,200 {PICK_ASPECT(6)} s1 wait wait expect:pxdiff:450,200,470,200 '
+             'expect:pxsame:450,100,470,100 poweroff'),
+    ],
+    # #104: Displayed Grid > Ticks (the 9th row): short marks at the edges' middles and a small centre cross, no full
+    # line (4:3: the top mark at y 20, the centre's arm at y 290, nothing at y 150); after a power-off it is still Ticks.
+    'grid-ticks-short-marks': [
+        Boot(f's1 wait wait {GRID_PICK(8)} expect:pxdiff:450,20,470,20 expect:pxdiff:450,290,470,290 '
+             'expect:pxsame:450,150,470,150 expect:pxdiff:70,299,70,320 expect:pxsame:200,299,200,320 poweroff'),
+        Boot('wait wait s1 wait wait expect:pxdiff:450,20,470,20 expect:pxsame:450,150,470,150 poweroff'),
+    ],
+    # #104 framing-lines-3: the Displayed Grid list draws our pictures for Cross / Ticks (44 x 34 at x 662..705, as the
+    # camera's own icons), from switch-on (no half-press first). Cross (the list's top row, y 91..124): its upright at
+    # x 683, a gap at x 673; Ticks (next row, y 123..156): the centre cross at y 140, nothing at y 132.
+    'grid-list-shows-cross-and-ticks-icons': [
+        Boot('wait wait menu wait left wait ok wait down wait ok wait' + ' down wait' * 7 +
+             ' expect:pxdiff:683,100,673,100 expect:pxdiff:673,107,673,100 expect:pxdiff:683,140,683,132 menu wait menu wait'
+             ' menu wait poweroff'),
+    ],
+    # #167 lv1 (level.s): the level gauge as a horizon line. Information 2 (om-emu's level display) after a tilt of
+    # roll 3: a white line through the middle, its left half higher (x 200: rows 286..287), its right half lower (x 700:
+    # rows 312..313); the camera's arc (its middle tick at 450, 430) and bar (600, 300) not drawn. Level: green rows
+    # 299..300 (luma 149). The next INFO display (Image Only): no line.
+    'level-horizon-line': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:3 wait expect:pxy:200,286,240,255 expect:pxy:700,313,240,255 '
+             'expect:pxy:200,300,0,20 expect:pxy:450,430,0,20 expect:pxy:600,300,0,20 tilt:0 wait '
+             'expect:pxy:200,299,140,160 expect:pxy:700,300,140,160 info wait expect:pxy:200,299,0,20 poweroff'),
+    ],
+    # The monitor in the selfie position (sw:fw_2403=0): the line leans the other way, as the camera's own gauge does.
+    # Turned back, it leans as before.
+    'level-horizon-line-in-the-selfie-position': [
+        Boot(f'{LEVEL_ON} wait wait info wait sw:fw_2403=0 wait tilt:3 wait expect:pxy:200,313,240,255 '
+             'expect:pxy:700,286,240,255 expect:pxy:200,286,0,20 tilt:0 wait sw:fw_2403=1 wait tilt:3 wait '
+             'expect:pxy:200,286,240,255 expect:pxy:700,313,240,255 poweroff'),
+    ],
+    # The same in portrait: 'level-line-in-portrait' with its top to the left.
+    'level-line-in-portrait-in-the-selfie-position': [
+        Boot(f'{LEVEL_ON} wait wait info wait sw:fw_2403=0 wait tilt:-85,3 wait wait expect:pxy:429,150,240,255 '
+             'expect:pxy:455,450,240,255 poweroff'),
+    ],
+    # #167 lv2 / lv4: swinging the camera through level. The camera sends its level display with byte 0 = 6 for one
+    # update while its reading is not valid (lv3 log), and lv1 left that update to the camera's own arc and bar (a flash,
+    # camera-seen). lv4 keeps the line shown and sends it as 2: no send with byte 0 = 6, and the line is still there.
+    'level-horizon-line-through-level': [
+        Boot(f'{LEVEL_ON} wait wait info wait varbad:60:0:6 tilt:-4 wait tilt:4 wait tilt:-4 wait tilt:4 wait expect:novarbad '
+             'expect:pxy:200,283,240,255 expect:pxy:700,316,240,255 expect:pxy:450,430,0,20 poweroff'),
+    ],
+    # #167 lv3 / lv4 (diagnostic): the debug log's LEVEL line counts the shooting-screen updates (and of them the second
+    # updater's, which om-emu never runs) by the level display's byte 0 and keeps the last changes; after Information 2 and a tilt, updates with byte 0 = 2 and a change with the line on
+    # (byte 0 2, orientation 0, valid 1, line 1).
+    'level-log-line': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:-4 wait tilt:4 wait s1 wait wait poweroff',
+             expect=[r'^level: updates=[1-9]\d* second=0 byte0="0:\d+, (?:1:1, )?2:[1-9]\d*[",].* tilted=0 level=4 shows=0 gauge=1 ',
+                     r'^level-changes: last=".* \d+:2/0/1/1[ "]']),
+    ],
+    # #167 lv9 (owner, lv8: "could we be able to adjust the colors? ... like how the gridline colors are set"): Grid
+    # Settings' two new rows, each with the camera's own pop-up list: Level Color (Tilted) -> Yellow (2), Level Color
+    # (Level) -> Blue (6). The line's end mark (rear x 120, row 299) is yellow (luma 226) at roll 5 and blue (74) at
+    # level, at once and again after a power-off (the settings store); the LEVEL line says so. Defaults (white 254,
+    # green 149) are outside both ranges. The second boot starts on the level display (kept over the power-off).
+    # #167 lv10 (owner, after mock-ups: "A: line moves"): the forward / back tilt moves the whole line, 8 px a degree of
+    # the reading (om-emu's reading is a third of its pitch input: pitch 9 -> 3 degrees -> 24 px), up for a positive
+    # reading: at x 200 the line on rows 276..277, nothing on its level rows; the end marks stay on rows 299..300.
+    # #206 lv20 (owner: with Both "you can't tell when you're level side to side"; "Yes, marks when fully level"): the
+    # line has the level colour when level side to side, whatever the forward / back tilt; the end marks only when level
+    # both ways. Off side to side (roll 5) both white, level forward / back or not. The same in portrait (roll -90: the
+    # line 24 px to the left at x 426, its top mark at 449,50).
+    'level-line-green-when-level-side-to-side': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:0,9 wait expect:pxy:200,276,140,160 expect:pxy:700,276,140,160 '
+             'expect:pxy:200,299,0,20 expect:pxy:120,299,240,255 expect:pxy:775,300,240,255 tilt:0,0 wait '
+             'expect:pxy:200,299,140,160 expect:pxy:120,299,140,160 tilt:5,0 wait expect:pxy:120,299,240,255 expect:pxy:200,299,0,20 '
+             'tilt:-90,9 wait wait expect:pxy:426,150,140,160 expect:pxy:449,50,240,255 s1 wait wait poweroff',
+             expect=[r'^level-shown: palette=22 marks=10 ']),
+    ],
+    # #206 lv20 ("the line still feels laggy"): the camera refreshes the shooting screen every 200 ms, so the line moved
+    # at most 5 times a second (every update 200 ms or more after the last in om-emu). While the line shows, a refresh
+    # every 50 ms: many updates less than 100 ms apart. Standard (the first boot, the default): the camera's own only.
+    # So too on the video switch (the last boot, the line still chosen).
+    'level-line-refreshed-faster': [
+        Boot('s1 wait wait info wait wait wait tilt:3 wait wait s1 wait wait poweroff',
+             expect=[r'^level: .* gauge=0 ', r'^level-intervals: .* extra=0$']),
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:3 wait wait wait tilt:0 wait wait wait s1 wait wait poweroff',
+             expect=[r'^level-intervals: lt50=\d+ lt100=[1-9]\d+ .* extra=[1-9]\d+$']),
+        Boot('s1 wait wait info wait tilt:3 wait wait wait tilt:0 wait wait wait s1 wait wait poweroff',
+             photo_switch=PHOTO_SWITCH_VIDEO, expect=[r'^level: .* gauge=1 ', r'^level-intervals: .* extra=0$']),
+    ],
+    # #167 lv10 (owner: "when you flip the camera to portrait orientation the old style level gauges come back"): in
+    # portrait the same line stands up through the middle: level (roll -90) green at x 449 (rows 150 and 50, the line
+    # and its top mark), the gap round the middle clear, the camera's portrait arc (x 285) gone; roll -85, pitch 3 (a
+    # reading of 1 degree): white, top to the right (x 455 at row 150, 429 at row 450).
+    'level-line-in-portrait': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:-90,0 wait wait expect:pxy:449,150,140,160 expect:pxy:449,50,140,160 '
+             'expect:pxy:450,300,0,20 expect:pxy:285,300,0,20 tilt:-85,3 wait wait expect:pxy:455,150,240,255 '
+             'expect:pxy:429,450,240,255 poweroff'),
+    ],
+    # #167 lv11 (owner: "a way to choose if you want horziontol leveling, vertical leveling, or both"): Grid Settings >
+    # Level Line Shows > Horizontal: the forward / back tilt no longer moves the line (pitch 9: still on rows 299..300 at
+    # x 200, green as the side is level, nothing at row 276); a side tilt still turns it (roll 5: white end mark).
+    'level-shows-side-tilt-only': [
+        Boot(f'{LEVEL_ON} {LEVEL_SHOWS(1)} s1 wait wait info wait tilt:0,9 wait expect:pxy:200,299,140,160 '
+             'expect:pxy:200,276,0,20 tilt:5,9 wait expect:pxy:120,299,240,255 poweroff',
+             expect=[r'^level: .* tilted=0 level=4 shows=1 gauge=1 ']),
+    ],
+    # ... > Vertical: a side tilt no longer turns the line (roll 5: flat and green on rows 299..300 at x 200 and 700);
+    # the forward / back tilt still moves it (pitch 9: white on row 276 at x 200 and 700).
+    'level-shows-front-back-only': [
+        Boot(f'{LEVEL_ON} {LEVEL_SHOWS(2)} s1 wait wait info wait tilt:5,0 wait expect:pxy:200,299,140,160 '
+             'expect:pxy:700,299,140,160 tilt:5,9 wait expect:pxy:200,276,240,255 expect:pxy:700,276,240,255 poweroff'),
+    ],
+    # #167 lv13 (owner: "when the camera is pointing straight down, the old level guage is there instead of the new
+    # one"): pointing straight down (display 11), the line, level and green across the middle (200,299), and no old
+    # bar (450,416); 10 degrees short of straight down, the line up by the lean (row 220). #206 lv21 (owner, lv20: "if the
+    # lens is pointed straight downwards ... does not work the same"): there green too while level side to side, the end
+    # marks white; leaning sideways as well (roll 5), the line white.
+    'level-line-pointing-down': [
+        Boot(f'{LEVEL_ON} s1 wait wait info wait tilt:0,90 wait wait expect:pxy:200,299,140,160 expect:pxy:450,416,0,20 '
+             'tilt:0,80 wait wait expect:pxy:200,220,140,160 expect:pxy:200,299,0,20 '
+             'expect:pxy:120,299,240,255 tilt:5,80 wait wait expect:pxy:200,217,240,255 poweroff'),
+    ],
+    # ... pointing straight up (10) and upside down (5): the line, level and green, no old bar or arc. lv21: 10 degrees
+    # short of straight up, the line down by the lean (row 378) and green, the marks white.
+    'level-line-pointing-up-and-upside-down': [
+        Boot(f'{LEVEL_ON} s1 wait wait info wait tilt:0,-90 wait wait expect:pxy:200,299,140,160 expect:pxy:450,416,0,20 '
+             'tilt:0,-80 wait wait expect:pxy:200,378,140,160 expect:pxy:120,299,240,255 '
+             'tilt:0,0 wait wait tilt:180,0 wait wait expect:pxy:200,299,140,160 expect:pxy:450,430,0,20 poweroff'),
+    ],
+    # #167 lv14 (owner: "allow me to choose default level gauges or cadiceus level gauges"); lv17 (owner: "I want the
+    # default to still be the om one, users can opt into ours"): a camera started blank shows the camera's own gauges:
+    # no line (200,299 dark), the arc with its lit ticks in their own places (the build leaves the four widgets' boxes
+    # stock: roll 1, one tick under the middle at 450,430; roll -2, the ticks at 436,432), and again after a power-off.
+    'level-gauge-camera-by-default': [
+        Boot('s1 wait wait info wait tilt:1,0 wait wait expect:pxy:450,430,240,255 expect:pxy:200,299,0,20 '
+             'tilt:-2,0 wait wait expect:pxy:436,432,240,255 poweroff'),
+        Boot('wait wait tilt:-2,0 wait wait expect:pxy:436,432,240,255 expect:pxy:200,299,0,20 s1 wait wait poweroff',
+             expect=[r'^level: .* tilted=0 level=4 shows=0 gauge=0 ']),
+    ],
+    # ... Level Gauge > Caduceus: the line, level and green, no tick (450,430 dark); then back to Standard: the camera's
+    # ticks in their own places again (the stock boxes back once the menu closes).
+    # #167 lv19: a panel made before the line's boxes went in (the camera's own boxes: om-emu shows only a stub of the
+    # line, the owner's camera "sometimes the level line doesnt show up") or while they went in (a half-written box
+    # reaching past the screen: om-emu draws the line off it): hzc_rep puts the widget's box right as it sets its
+    # picture, landscape, portrait and the viewfinder; counted in the LEVEL line. Both caught on lv18's build.
+    'level-line-panel-made-before-the-boxes': [
+        Boot(f'{LEVEL_ON} {LEVEL_STOCK_RECS} menu wait wait menu wait wait info wait tilt:3 wait wait '
+             'expect:pxy:200,286,240,255 expect:pxy:700,313,240,255 tilt:-90,0 wait wait expect:pxy:449,150,140,160 '
+             'eye wait wait tilt:0,0 wait wait expect:pxy:300,384,110,126 s1 wait wait poweroff',
+             expect=[r'^level: .* gauge=1 boxes_fixed=[1-9]\d* boxes_refused=0$', r'^level-before: restarted=no$']),
+    ],
+    'level-line-panel-made-half-way-through-the-boxes': [
+        Boot(f'{LEVEL_ON} {LEVEL_TORN_RECS} menu wait wait menu wait wait info wait tilt:3 wait wait '
+             'expect:pxy:200,286,240,255 expect:pxy:700,313,240,255 tilt:-90,0 wait wait expect:pxy:449,150,140,160 '
+             's1 wait wait poweroff',
+             expect=[r'^level: .* boxes_fixed=[1-9]\d* boxes_refused=0$']),
+    ],
+    # #167 lv19: the level's restart note (hz_bcin): one kept from the start before (as a restart leaves it: om-emu
+    # starts with clear memory, so put in) is in the level-before line; one with a word that does not match its complement
+    # (the camera, lv19: memory kept over a quick off / on, some bits lost) is not called a restart.
+    'level-restart-note-in-the-log': [
+        Boot('s1 wait wait poke:{hz_bprev}=4c56423102000000a08601000700000003000000000000000000000000000000fdffffff5f79fefff8fffffffcffffffffffffff s1 wait wait poweroff',
+             expect=[r'^level-before: restarted=yes stage=2 last_us=100000 updates=7 boxes_fixed=3$']),
+        Boot('s1 wait wait poke:{hz_bprev}=4c56423102000000a08601000700008003000000000000000000000000000000fdffffff5f79fefff8fffffffcffffffffffffff s1 wait wait poweroff',
+             expect=[r'^level-before: restarted=no memory=damaged$']),
+    ],
+    'level-gauge-caduceus-and-back-to-camera': [
+        Boot(f'{LEVEL_ON} info wait tilt:0,0 wait wait expect:pxy:200,299,140,160 expect:pxy:450,430,0,20 '
+             f'{LEVEL_GAUGE(False, True)} s1 wait wait tilt:1,0 wait wait expect:pxy:450,430,240,255 '
+             'expect:pxy:200,299,0,20 poweroff'),
+    ],
+    'level-colours-picked-and-kept': [
+        Boot(f'{LEVEL_ON} {LEVEL_COLOURS} s1 wait wait info wait tilt:5 wait expect:pxy:120,299,215,235 '
+             'tilt:0 wait expect:pxy:120,299,64,84 poweroff'),
+        Boot('wait wait tilt:5 wait expect:pxy:120,299,215,235 tilt:0 wait expect:pxy:120,299,64,84 '
+             's1 wait wait poweroff', expect=[r'^level: .* tilted=2 level=6 shows=0 gauge=1 ']),
+    ],
+    # #167 lv5 (owner, lv4: "doesnt get steep enough", "the green line when level can have too much angle"): at roll
+    # 15 the line follows (x 160: rows 222..223, x 740: rows 376..377; lv1..lv4 stopped at 10 degrees), and at roll 0.4
+    # it is white, not green (green within 0.2 degree; lv1..lv4: 0.4).
+    'level-horizon-line-steep-and-green': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:15 wait expect:pxy:160,222,240,255 expect:pxy:740,377,240,255 '
+             'tilt:0.4 wait expect:pxy:200,298,240,255 poweroff'),
+    ],
+    # #167 lv8 (owner, lv7: "the outside indicator marks ... white when out of level, then green when in level"): the
+    # short marks at the line's ends (rear x 110..137 and 762..789, rows 299..300) green when level, white at roll 5
+    # (lv1..lv7: light grey at any roll).
+    'level-horizon-line-marks-follow': [
+        Boot(f'{LEVEL_ON} wait wait info wait tilt:0 wait expect:pxy:120,299,140,160 expect:pxy:775,300,140,160 '
+             'tilt:5 wait expect:pxy:120,299,240,255 expect:pxy:775,300,240,255 poweroff'),
+    ],
+    # #167 lv1: the same line in the viewfinder (1024 x 768), round its middle: level, green rows 384..385 (luma 118);
+    # roll -3, the left half lower (x 300: rows 394..396) and the right half higher (x 724: rows 373..375).
+    'level-horizon-line-viewfinder': [
+        Boot(f'{LEVEL_ON} wait wait eye wait info wait tilt:0 wait expect:pxy:300,384,110,126 expect:pxy:724,385,110,126 '
+             'tilt:-3 wait expect:pxy:300,395,190,210 expect:pxy:724,374,190,210 expect:pxy:300,384,0,20 tft wait poweroff'),
+    ],
     'crop-grid-thirds-in-the-xpan-strip': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {GRID_THIRDS} '
              'expect:pxdiff:300,300,310,300 expect:pxsame:300,120,310,120 expect:pxdiff:450,243,450,250 poweroff'),
@@ -1148,6 +3021,38 @@ TESTS = {
              f'{SCP_ASPECT(-1)} s1 wait wait {EVF_FRAME_AT_COL(32)} {EVF_FRAME_AT_COL(993)} '
              f'{SCP_ASPECT(-4)} s1 wait wait {EVF_FRAME_AT_ROW(97)} {EVF_FRAME_AT_ROW(672)} poweroff', env=(('DEVICE', 'evf'),)),
     ],
+    # crop built-in 4 (camera cb3: in viewfinder Style 1 / 2 "the outside gridlines are the 4:3 (for 5:4) and 16:9 for
+    # the other two"): those styles draw no frame lines but a box round the picture, from table 0x60378140 (1024 x 768,
+    # drawn one px up / left of its numbers), now read from cr_ebt. The crop's own: Style 1 XPan rows 157 / 533 and none
+    # at 16:9's 59; 21:9 127 / 563 (the style stays 16:9's: the box still follows); 5:4 columns 80 / 942 and none at
+    # 4:3's 51; 16:9 back at 59 / 632. Style 2 (its own test, from a fresh camera): XPan's rows too.
+    'crop-frame-box-in-viewfinder-style-1': [
+        Boot(f's1 wait wait {EVF_STYLE(1)} {PICK_ASPECT(6)} s1 wait wait eye wait wait {EVF_FRAME_AT_ROW(157)} '
+             f'{EVF_FRAME_AT_ROW(533)} {EVF_NO_FRAME_AT_ROW(59)} {SCP_ASPECT(1)} s1 wait wait {EVF_FRAME_AT_ROW(127)} '
+             f'{EVF_FRAME_AT_ROW(563)} {EVF_NO_FRAME_AT_ROW(59)} {SCP_ASPECT(-2)} s1 wait wait {EVF_FRAME_AT_COL(80)} '
+             f'{EVF_FRAME_AT_COL(942)} expect:pxsame:51,384,63,384 {SCP_ASPECT(-4)} s1 wait wait {EVF_FRAME_AT_ROW(59)} '
+             f'{EVF_FRAME_AT_ROW(632)} poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    'crop-frame-box-in-viewfinder-style-2': [
+        Boot(f's1 wait wait {EVF_STYLE(2)} {PICK_ASPECT(6)} s1 wait wait eye wait wait {EVF_FRAME_AT_ROW(157)} '
+             f'{EVF_FRAME_AT_ROW(533)} {EVF_NO_FRAME_AT_ROW(59)} poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # #220: focus stacking's frame (0.86 of the picture) at a crop: rear XPan rows 157 / 440 and none at 16:9's 83; 21:9
+    # rows 134 / 464; 5:4 columns 127 / 770 and none at 4:3's 107; 16:9 keeps rows 83 / 516. Viewfinder: XPan rows
+    # 222 / 545, 21:9 rows 196 / 571, 5:4 columns 100 / 922, 16:9 rows 137 / 631. Before, the crops had 16:9's / 4:3's frame.
+    'crop-focus-stacking-frame-in-the-strip': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait {STACKING_ON} s1 wait wait {FRAME_AT_ROW(157)} {FRAME_AT_ROW(440)} '
+             f'{NO_FRAME_AT_ROW(83)} {SCP_ASPECT(1)} s1 wait wait {FRAME_AT_ROW(134)} {FRAME_AT_ROW(464)} '
+             f'{SCP_ASPECT(-2)} s1 wait wait {FRAME_AT_COL(127)} {FRAME_AT_COL(770)} {NO_FRAME_AT_COL(107)} '
+             f'{SCP_ASPECT(-4)} s1 wait wait {FRAME_AT_ROW(83)} {FRAME_AT_ROW(516)} poweroff'),
+    ],
+    'crop-focus-stacking-frame-in-the-viewfinder': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait {STACKING_ON} s1 wait wait eye wait wait {EVF_FRAME_AT_ROW(222)} '
+             f'{EVF_FRAME_AT_ROW(545)} {EVF_NO_FRAME_AT_ROW(137)} {SCP_ASPECT(1)} s1 wait wait {EVF_FRAME_AT_ROW(196)} '
+             f'{EVF_FRAME_AT_ROW(571)} {EVF_NO_FRAME_AT_ROW(137)} {SCP_ASPECT(-2)} s1 wait wait {EVF_FRAME_AT_COL(100)} '
+             f'{EVF_FRAME_AT_COL(922)} {SCP_ASPECT(-4)} s1 wait wait {EVF_FRAME_AT_ROW(137)} {EVF_FRAME_AT_ROW(631)} poweroff',
+             env=(('DEVICE', 'evf'),)),
+    ],
     # framelines-1: video keeps its own frame: with XPan saved, a video boot draws no line at the strip's edge.
     'crop-frame-lines-not-in-video': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {FRAME_AT_ROW(134)} poweroff'),
@@ -1157,12 +3062,110 @@ TESTS = {
         Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait {GRID_THIRDS} '
              'expect:pxdiff:300,120,310,120 expect:pxdiff:450,215,450,225 poweroff'),
     ],
-    # crop round 3: the AF target screen at XPan draws its area outline (x 2) and the Single target (x 506..532), as at
+    # crop round 3: the AF target screen at XPan draws its area outline (x 2) and the Single target (x 367..393), as at
     # 16:9 (the pinned om-emu showed neither before: the GUI's screen spec held ratio 6, which no layout table has).
     'crop-af-target-drawn-at-xpan': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait left wait wait main-1 wait '
-             'expect:pxdiff:2,300,10,300 expect:pxdiff:506,300,500,300 menu wait s1 wait wait poweroff'),
+             'expect:pxdiff:2,300,10,300 expect:pxdiff:367,300,361,300 menu wait s1 wait wait poweroff'),
     ],
+    # crop built-in 5 (#204; owner: "focus should only cover visible strip just like every other crop mode"): the AF
+    # target screen's target stops at the strip's edge, as at the camera's own ratios. XPan: 5 x up -> its top edge at
+    # row 138 and none at 16:9's 63 (cb4: the target went on to 63, into the bar), 10 x down -> its top at 410.
+    'crop-af-target-kept-to-the-strip': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait left wait wait' + ' up wait' * 5 +
+             ' expect:pxdiff:405,138,405,128 expect:pxsame:405,63,405,73' + ' down wait' * 10 +
+             ' expect:pxdiff:405,410,405,400 expect:pxsame:405,485,405,495 menu wait s1 wait wait poweroff'),
+    ],
+    # ... 21:9: up -> its top at 113.
+    'crop-af-target-kept-to-the-strip-21-9': [
+        Boot(f's1 wait wait {PICK_ASPECT(7)} s1 wait wait left wait wait' + ' up wait' * 8 +
+             ' expect:pxdiff:405,113,405,103 menu wait s1 wait wait poweroff'),
+    ],
+    # ... 5:4: left -> its left edge at column 110 and none at 4:3's 51.
+    'crop-af-target-kept-to-the-strip-5-4': [
+        Boot(f's1 wait wait {PICK_ASPECT(5)} s1 wait wait left wait wait' + ' left wait' * 8 +
+             ' expect:pxdiff:110,300,104,300 expect:pxsame:51,300,61,300 menu wait s1 wait wait poweroff'),
+    ],
+    # feffef on #210 (2026-12-21), 1: with the Digital Tele-converter on, the target screen showed the base's half-size
+    # area and the target jumped to the far side at the strip's edge (the area was wider than the target's limits). XPan:
+    # the outline's top at row 128, 6 x up -> the target stays at the top (its left edge x 240, rows 125..226), 11 x down
+    # -> at the bottom. 5:4: the outline's left edge at column 104, 11 x left -> it stays at the
+    # left (rows 231..368, x 140), 19 x right -> at the right (x 633).
+    'crop-af-target-with-the-tele-converter': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {TELE_ON} left wait wait expect:pxdiff:100,128,100,140' +
+             ' up wait' * 6 + ' expect:pxdiff:240,200,232,200 expect:pxsame:240,420,232,420' + ' down wait' * 11 +
+             ' expect:pxdiff:240,420,232,420 expect:pxsame:240,200,232,200 menu wait s1 wait wait poweroff'),
+    ],
+    'crop-af-target-with-the-tele-converter-5-4': [
+        Boot(f's1 wait wait {PICK_ASPECT(5)} s1 wait wait {TELE_ON} left wait wait expect:pxdiff:104,500,120,500' +
+             ' left wait' * 11 + ' expect:pxdiff:140,300,130,300 expect:pxsame:633,300,625,300' + ' right wait' * 19 +
+             ' expect:pxdiff:633,300,625,300 expect:pxsame:140,300,130,300 menu wait s1 wait wait poweroff'),
+    ],
+    # feffef on #210, 2: in Sequential SH2 the camera's 4:3 area is rows 2..24 (the outline y 47..555); 5:4 had 4:3's
+    # width there, and the target went past the strip. 9 x left -> the target stays at the strip's left edge (x 110).
+    'crop-af-target-in-sh2-5-4': [
+        Boot(f's1 wait wait {PICK_ASPECT(5)} s1 wait wait {DRIVE_SH2} left wait wait expect:pxdiff:200,47,200,60' +
+             ' left wait' * 9 + ' expect:pxdiff:110,300,104,300 expect:pxsame:663,300,655,300 menu wait s1 wait wait poweroff'),
+    ],
+    # feffef on #210, 3: with AF Area Pointer On2, in-focus squares in the bars: the AF module picked among the base's
+    # points. Its window on the 39 x 27 point grid ({u16 rows, columns} at 0xa33ca38e, written by 0x60903e88) is the
+    # crop's strip: XPan 13 x 39, 21:9 15 x 39, 5:4 27 x 35; the camera's 1:1 (27 x 29) and 16:9 (19 x 39) as they were.
+    'crop-af-points-kept-to-the-strip': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait expect:mem:a33ca38e=0d002700 {SCP_ASPECT(1)} s1 wait wait '
+             f'expect:mem:a33ca38e=0f002700 {SCP_ASPECT(-2)} s1 wait wait expect:mem:a33ca38e=1b002300 {SCP_ASPECT(-2)} '
+             f's1 wait wait expect:mem:a33ca38e=1b001d00 {SCP_ASPECT(-2)} s1 wait wait expect:mem:a33ca38e=13002700 poweroff'),
+    ],
+    # ... with the Digital Tele-converter on: XPan / 21:9 7 x 19, 5:4 13 x 17, 16:9 9 x 19 as it was.
+    'crop-af-points-with-the-tele-converter': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {TELE_ON} expect:mem:a33ca38e=07001300 {SCP_ASPECT(1)} s1 wait '
+             f'wait expect:mem:a33ca38e=07001300 {SCP_ASPECT(-2)} s1 wait wait expect:mem:a33ca38e=0d001100 '
+             f'{SCP_ASPECT(-4)} s1 wait wait expect:mem:a33ca38e=09001300 poweroff'),
+    ],
+    # ... in Sequential SH2: 5:4 23 x 35, 4:3 23 x 39 as it was.
+    'crop-af-points-in-sh2': [
+        Boot(f's1 wait wait {PICK_ASPECT(5)} s1 wait wait {DRIVE_SH2} expect:mem:a33ca38e=17002300 '
+             'ok wait right wait right wait' + ' main-1 wait' * 5 + ' ok wait wait s1 wait wait expect:mem:a33ca38e=17002700 poweroff'),
+    ],
+    # crop built-in 5: the camera's own ratios and video keep their areas. 16:9: up -> the target's top at 63; 4:3:
+    # left -> its left edge at 51; video with XPan saved: up -> the same place as video with 4:3 saved (rows 76 / 86).
+    'crop-af-target-stock-ratios-unchanged': [
+        Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait left wait wait' + ' up wait' * 5 +
+             f' expect:pxdiff:405,63,405,53 menu wait s1 wait wait {SCP_ASPECT(-1)} s1 wait wait left wait wait' +
+             ' left wait' * 8 + ' expect:pxdiff:51,278,45,278 menu wait s1 wait wait poweroff'),
+    ],
+    # crop built-in 5, cb7 (camera cb5 / cb6: at XPan / 21:9 the camera focused closer to the centre than the target):
+    # the AF module's own copy of Image Aspect (0xa33f2cb0, from 0x609b3c1f, which gives the camera's 17:9 as 16:9)
+    # holds the crop's base: XPan / 21:9 3 (16:9), 5:4 1 (4:3), and the debug log counts those reads (cr_afi).
+    'crop-af-module-takes-the-base-ratio': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait expect:mem:a33f2cb0=03 {SCP_ASPECT(1)} s1 wait wait '
+             f'expect:mem:a33f2cb0=03 {SCP_ASPECT(-2)} s1 wait wait expect:mem:a33f2cb0=01 poweroff',
+             expect=[CROP_AF_BASE()]),
+    ],
+    # ... and the camera's own ratios reach it as they are: 4:3 1, 16:9 3.
+    'crop-af-module-stock-ratios-as-they-are': [
+        Boot(f's1 wait wait {PICK_ASPECT(1)} s1 wait wait expect:mem:a33f2cb0=03 {SCP_ASPECT(-1)} s1 wait wait '
+             'expect:mem:a33f2cb0=01 poweroff'),
+    ],
+    'crop-af-target-video-keeps-its-area': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait poweroff'),
+        Boot('wait wait s1 wait wait left wait wait' + ' up wait' * 5 + ' expect:pxdiff:400,76,400,66 menu wait poweroff',
+             photo_switch=PHOTO_SWITCH_VIDEO),
+    ],
+    # A whole photo: the full press, the camera's own capture and JPEG, the file on the card, then playback.
+    'photo-on-a-film-carries-its-name-and-code': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait s2 wait wait s1 wait wait poweroff', photo=photo_on_film_2)],
+    'photo-at-xpan-has-the-crops-size': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait s2 wait wait s1 wait wait poweroff', photo=photo_at_xpan)],
+    'playback-names-the-film-of-a-photo': [
+        Boot(f's1 wait wait s2 wait wait play wait wait wait info wait wait fhash:color1:{PLAY_MODE_BOX} play wait wait '
+             f's1 wait wait {PICK_FILM_2} s1 wait wait s2 wait wait play wait wait wait fhash:film2:{PLAY_MODE_BOX} '
+             f'expect:ink:{PLAY_MODE_BOX} expect:fdiff:color1:film2 play wait wait poweroff')],
+    # Two photos on COLOR 1, the first without a film: a step between them draws the label again, both ways.
+    'playback-label-follows-the-film-between-photos': [
+        Boot(f's1 wait wait s2 wait wait play wait wait wait info wait wait fhash:color1:{PLAY_MODE_BOX} play wait wait '
+             f's1 wait wait {PICK_FILM_2} s1 wait wait s2 wait wait play wait wait wait fhash:film2:{PLAY_MODE_BOX} '
+             f'expect:fdiff:color1:film2 left wait wait wait fhash:back1:{PLAY_MODE_BOX} expect:fsame:color1:back1 '
+             f'right wait wait wait fhash:back2:{PLAY_MODE_BOX} expect:fsame:film2:back2 play wait wait poweroff')],
     # #97: Magnify (Delete = Magnify) at XPan: the live view's zoom area lookup (getZoomArea) finds 16:9's row (a3 2);
     # before, its chain had no row for 5 / 6 / 7 and it gave no area (0), whose limits adjustCoordinates then read from
     # address 0 (camera: black screen, a click, the camera stuck). After a power-off, at 5:4: 4:3's row (a3 0).
@@ -1173,11 +3176,51 @@ TESTS = {
         Boot(f's1 wait wait {DELETE_KEYSTONE} s1 wait wait count:{KEYSTONE_LONG}:* delete wait '
              f'expect:count:{KEYSTONE_LONG}=0 hold:delete wait expect:count:{KEYSTONE_LONG}=1 s1 wait wait poweroff'),
     ],
+    # #213: an arrow's release and long press reach the function's state as AF-ON's do. Up = Focus Stacking: a press runs
+    # no long-press step, a hold runs it once (its settings open). Before, the state had no entry for an arrow.
+    'arrow-long-press-opens-the-function-settings': [
+        Boot(f's1 wait wait {UP_FOCUS_STACKING} s1 wait wait count:{STACKING_LONG}:* up wait expect:count:{STACKING_LONG}=0 '
+             f'up wait hold:up wait expect:count:{STACKING_LONG}=1 s1 wait wait poweroff'),
+    ],
+    'arrow-release-ends-the-function-press': [
+        Boot(f's1 wait wait {UP_RAW} s1 wait wait count:{RAW_RELEASE}:* up wait '
+             f'expect:count:{RAW_RELEASE}=1 s1 wait wait poweroff'),
+    ],
+    'arrow-release-ends-the-iso-press': [
+        Boot(f's1 wait wait {UP_ISO} s1 wait wait count:{ISO_RELEASE}:* up wait expect:count:{ISO_RELEASE}=1 '
+             's1 wait wait poweroff'),
+    ],
+    # Up = RAW: held with a dial turned, its release closes the choices
+    'arrow-release-closes-the-dial-choices': [
+        Boot(f's1 wait wait {UP_RAW} s1 wait wait count:{RAW_DIAL_RELEASE}:* up:down wait main+1 wait '
+             f'expect:count:{RAW_DIAL_RELEASE}=0 up:up wait expect:count:{RAW_DIAL_RELEASE}=1 s1 wait wait poweroff'),
+    ],
+    # An arrow pressed while |o| holds CP's choices open does not close them. Not Delete: it shares one A/D input with the
+    # arrows, which reads one key at a time.
+    'arrow-press-during-a-held-button-changes-nothing': [
+        Boot(f's1 wait wait {LVKEY_CP} s1 wait wait count:{CP_DIAL_RELEASE}:* lvkey:down wait main+1 wait up wait '
+             f'expect:count:{CP_DIAL_RELEASE}=0 lvkey:up wait expect:count:{CP_DIAL_RELEASE}=1 s1 wait wait poweroff'),
+    ],
     'crop-magnify-finds-its-zoom-area': [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {DELETE_MAGNIFY} s1 wait wait hit:{ZOOM_ROW}:a3=2 delete wait '
              'expect:hit delete wait s1 wait wait poweroff', expect=[CROP_NOW(6), CROP_ZOOM_MAPPED()]),
         Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait {SCP_ASPECT(-1)} {CROP_ASPECT_IS(5)} s1 wait wait '
              f'hit:{ZOOM_ROW}:a3=0 delete wait expect:hit delete wait s1 wait wait poweroff', expect=[CROP_NOW(5), CROP_ZOOM_MAPPED()]),
+    ],
+    # crop built-in 2 (#204): Magnify keeps its frame inside the crop. adjustZoomFrameLimitPos took the base ratio's
+    # rectangle since #97 (16:9's at XPan / 21:9: the frame could go into the bars); cr_zl narrows it to the strip,
+    # centred: rear screen XPan y 134..466, 21:9 y 107..492, 5:4 x 75..825 (the crop frame lines' places). 4:3 keeps
+    # the camera's own rectangle (nothing narrowed).
+    'crop-magnify-kept-in-the-crop': [
+        Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {DELETE_MAGNIFY} s1 wait wait delete wait '
+             f'expect:mem:{{cr_zb}}={CROP_ZB(0, 134, 900, 466)} delete wait delete wait s1 wait wait poweroff',
+             expect=[CROP_NOW(6), CROP_MAGNIFY('[1-9]\\d*')]),
+        Boot(f'wait wait s1 wait wait {SCP_ASPECT(1)} s1 wait wait delete wait expect:mem:{{cr_zb}}={CROP_ZB(0, 107, 900, 492)} '
+             'delete wait delete wait s1 wait wait poweroff', expect=[CROP_NOW(7), CROP_MAGNIFY('[1-9]\\d*')]),
+        Boot(f'wait wait s1 wait wait {SCP_ASPECT(-2)} s1 wait wait delete wait expect:mem:{{cr_zb}}={CROP_ZB(75, 0, 825, 600)} '
+             'delete wait delete wait s1 wait wait poweroff', expect=[CROP_NOW(5), CROP_MAGNIFY('[1-9]\\d*')]),
+        Boot(f'wait wait s1 wait wait {SCP_ASPECT(-5)} s1 wait wait delete wait delete wait delete wait s1 wait wait '
+             'poweroff', expect=[CROP_NOW(1), CROP_MAGNIFY('0')]),
     ],
     # #97: the Image Aspect screen on XPan and 21:9 (after the first half-press: their sizes are in the code block)
     # shows the row names (RAW, Large ...) and a screen of its own for each; before, both kept 3:4's name and sizes and
@@ -1186,22 +3229,406 @@ TESTS = {
         Boot(f's1 wait wait {OPEN_IMAGE_ASPECT}' + ' down wait' * 6 + f' {ASPECT_ROW_NAMES} fhash:xpan down wait '
              f'{ASPECT_ROW_NAMES} fhash:w21 expect:fdiff:xpan:w21 menu wait menu wait s1 wait wait poweroff'),
     ],
-    # better grain g2: the Film Grain row steps 0..5 (no step past 5) and keeps the old level byte in step (5 -> High 3,
-    # 2 -> Low 1); the Grain Size row (Medium -> Coarse); both kept over a power-off (the debug log's NOW line).
+    # #184 (htreguier): the |o| button shows the full Super Control Panel on the rear screen, with no live view. Its Image Aspect cell (0x611e26e4) has a value -> slot list of its own, so after
+    # a half-press it was empty at 5:4 / XPan / 21:9. Now XPan, 21:9, 5:4 each draw a label in the cell (rear screen
+    # y 457..524 between the rows' lines, the label at x 515..608), and 16:9 after XPan (16:9's slot, borrowed by XPan)
+    # draws a label too, not XPan's.
+    'crop-full-scp-cell-shows-crop-label': [
+        Boot(f's1 wait wait {REAR_PANEL_ON} s1 wait wait {FULL_SCP_ASPECT_INK} {PICK_ASPECT(6)} s1 wait wait '
+             f'{FULL_SCP_ASPECT_INK} fhash:xpan:{FULL_SCP_ASPECT_BOX} {SCP_ASPECT(1)} s1 wait wait {FULL_SCP_ASPECT_INK} {SCP_ASPECT(-2)} s1 '
+             f'wait wait {FULL_SCP_ASPECT_INK} {SCP_ASPECT(-4)} s1 wait wait {FULL_SCP_ASPECT_INK} fhash:w169:{FULL_SCP_ASPECT_BOX} '
+             'expect:fdiff:xpan:w169 poweroff', expect=[CROP_NOW(3)]),
+    ],
+    # better grain g2: Film Grain's Strength steps 0..5 (no step past 5) and keeps the old level byte in step (5 -> High
+    # 3, 2 -> Low 1); its Size (menu-order: the same page, the front dial) Medium -> Coarse; both kept over a power-off
+    # (the debug log's NOW line).
     'grain-rows-strength-and-size-kept': [
-        Boot(f's1 wait wait {OPEN_GRAIN}' + ' right wait' * 7 + ' expect:p:85=03 left wait left wait left wait'
-             ' expect:p:85=01 down wait right wait menu wait wait s1 wait wait poweroff', expect=[GRAIN_2_COARSE]),
+        Boot(f's1 wait wait {OPEN_GRAIN}' + ' main+1 wait' * 7 + ' expect:p:85=03 main-1 wait main-1 wait main-1 wait'
+             ' expect:p:85=01 sub-1 wait sub-1 wait menu wait wait s1 wait wait poweroff', expect=[GRAIN_2_COARSE]),
         Boot('wait wait s1 wait wait expect:p:85=01 poweroff', expect=[GRAIN_2_COARSE]),
     ],
     # Halation Radius: the row steps Bloom -> Tight -> Medium (a choice row: it wraps, Wide -> Bloom, as the others); a
     # Film Grain strength set after it keeps the radius (gs_wr / rz_gk), and the radius set back to Bloom keeps the
     # grain (rz_wr); all kept over a power-off.
+    # Film ISO: FILM 2 has ISO 800 in FILMISO.BIN: picking it (ISO Auto before) sets 800 at once, as the panel closes
+    'film-iso-film-sets-its-iso': [
+        Boot(f's1 wait wait {FI_FILM_1} {FI_NEXT} {FI_ISO_IS(2048)} {FI_CLOSE} s1 wait wait poweroff', card=FI_CARD,
+             expect=[*P_ISO('800'), FI_LINE(r'1 set_iso=800 put_back=2 ')]),
+    ],
+    # ... FILM 1 has none: ISO stays as it was (Auto), nothing written
+    'film-iso-film-without-iso-leaves-iso-alone': [
+        Boot(f's1 wait wait {FI_FILM_1} {FI_ISO_IS(0)} {FI_CLOSE} s1 wait wait poweroff', card=FI_CARD,
+             expect=[*P_ISO('Auto'), FI_LINE(r'1 set_iso=none put_back=0 ')]),
+    ],
+    # ... the code file but no FILMISO.BIN: no hold anywhere, the camera as before
+    'film-iso-no-iso-file-leaves-iso-alone': [
+        Boot(f's1 wait wait {FI_FILM_2} {FI_ISO_IS(0)} s1 wait wait poweroff', card={**FI_CARD, 'FILMISO.BIN': None},
+             expect=[*P_ISO('Auto'), FI_LINE(r'0 set_iso=none put_back=0 ')]),
+    ],
+    # ... FILM 2 (800) -> FILM 3 (1600) -> FILM 4 (none): each at once; the ISO from before (Auto) back after FILM 3
+    'film-iso-film-to-film-at-once': [
+        Boot(f's1 wait wait {FI_FILM_1} {FI_NEXT} {FI_ISO_IS(2048)} {FI_NEXT} {FI_ISO_IS(2304)} {FI_NEXT} {FI_ISO_IS(0)} '
+             f'{FI_CLOSE} s1 wait wait poweroff', card=FI_CARD,
+             expect=[FI_LINE(r'1 set_iso=none .*earlier_iso=none given_back=1 ')]),
+    ],
+    # ... the panel's ISO cell, both dials, and its ISO screen: ISO stays 800 (the card file's hook in Set)
+    'film-iso-held-at-the-panel': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait {FI_ISO_CELL} main+1 wait {FI_ISO_IS(2048)} sub+1 wait '
+             f'{FI_ISO_IS(2048)} ok wait main+1 wait {FI_ISO_IS(2048)} ok wait wait s1 wait wait poweroff', card=FI_CARD,
+             expect=[*P_ISO('800'), FI_LINE(r'.* put_back=2 held=3 refused=0 ')]),
+    ],
+    # ... power off and on: the hold stays and the ISO from before is remembered (camera memory M); then a card
+    # without FILMISO.BIN: no hold, the earlier ISO (Auto) back at the first half-press
+    'film-iso-earlier-iso-comes-back': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait poweroff', card=FI_CARD, expect=[*P_ISO('800')]),
+        Boot(f'wait wait s1 wait wait {FI_ISO_IS(2048)} poweroff',
+             expect=[FI_LINE(r'1 set_iso=800 put_back=0 .*earlier_iso=Auto given_back=0 ')]),
+        Boot(f'wait wait s1 wait wait {FI_ISO_IS(0)} poweroff', card={'FILMISO.BIN': None},
+             expect=[*P_ISO('Auto'), FI_LINE(r'0 .*earlier_iso=none given_back=1 ')]),
+    ],
+    # ... and a card without the code file: the flashed fallback gives it back
+    'film-iso-no-code-file-gives-the-earlier-iso-back': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait poweroff', card=FI_CARD, expect=[*P_ISO('800')]),
+        Boot(f'wait wait s1 wait wait {FI_ISO_IS(0)} {FI_HOOK_STOCK} poweroff', card={'CODE.BIN': None},
+             expect=[*P_ISO('Auto'), r'^film-iso: code=2 fallback_back=1$']),
+    ],
+    # ... and switching on with no card at all (om-emu: the card's mount words cleared before the first half-press):
+    # no code can load, the flashed fallback gives the earlier ISO back
+    'film-iso-no-card-gives-the-earlier-iso-back': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait poweroff', card=FI_CARD, expect=[*P_ISO('800')]),
+        Boot(f'wait wait {FI_NO_CARD} s1 wait wait {FI_ISO_IS(0)} {FI_HOOK_STOCK} poweroff', no_log=True),
+    ],
+    # ... video is free: a video boot does nothing (no put-back, the earlier ISO still kept even with the file gone);
+    # the next photo boot gives it back
+    'film-iso-video-free': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait poweroff', card=FI_CARD, expect=[*P_ISO('800')]),
+        Boot('wait wait wait s1 wait wait poweroff', card={'FILMISO.BIN': None}, photo_switch=PHOTO_SWITCH_VIDEO,
+             expect=[FI_LINE(r'.* put_back=0 held=0 refused=0 earlier_iso=Auto given_back=0 ')]),
+        Boot('wait wait s1 wait wait poweroff', expect=[FI_LINE(r'.*earlier_iso=none given_back=1 ')]),
+    ],
+    # ... nothing before the first look (the start-up rule): the card file is opened only after it, and the camera's
+    # Set keeps its stock bytes until then
+    'film-iso-waits-for-the-first-look': [
+        Boot(f'wait wait {FI_HOOK_STOCK} s1 wait wait {FI_HOOK_IN} poweroff', card=FI_CARD,
+             watch=('cm_go', 'pi_open', 'pi_tagref'), hits=film_iso_waits_for_the_first_look),
+    ],
+    # ... ISO L80 / L100 are the camera's own values: its panel steps from Auto to L80 = 1194, L100 = 1280, then
+    # ISO 200 = 1536, as the firmware's table (research/NOTES.md); no hold here
+    'film-iso-low-values-are-the-cameras': [
+        Boot(f's1 wait wait {FI_ISO_CELL} main+1 wait {FI_ISO_IS(1194)} main+1 wait {FI_ISO_IS(1280)} main+1 wait '
+             f'{FI_ISO_IS(1536)} poweroff', card={**FI_CARD, 'FILMISO.BIN': None}),
+    ],
+    # ... FILM 2 = L80, FILM 3 = L100 in FILMISO.BIN: each set at once (from Auto), and Auto back with FILM 4 (none)
+    'film-iso-low-film-to-film-at-once': [
+        Boot(f's1 wait wait {FI_FILM_1} {FI_NEXT} {FI_ISO_IS(1194)} {FI_NEXT} {FI_ISO_IS(1280)} {FI_NEXT} {FI_ISO_IS(0)} '
+             f'{FI_CLOSE} s1 wait wait poweroff', card=FI_LOW_CARD,
+             expect=[FI_LINE(r'1 set_iso=none .*earlier_iso=none given_back=1 ')]),
+    ],
+    # ... L80 held: the panel's ISO cell, both dials, and its ISO screen leave it at L80
+    'film-iso-low-held-at-the-panel': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait {FI_ISO_CELL} main+1 wait {FI_ISO_IS(1194)} sub+1 wait '
+             f'{FI_ISO_IS(1194)} ok wait main+1 wait {FI_ISO_IS(1194)} ok wait wait s1 wait wait poweroff', card=FI_LOW_CARD,
+             expect=[*P_ISO('80'), FI_LINE(r'1 set_iso=80 put_back=2 held=3 refused=0 ')]),
+    ],
+    # ... the user's own ISO (here L100, set on the panel) is kept while an L80 film holds, and comes back without it
+    'film-iso-low-own-iso-comes-back': [
+        Boot(f's1 wait wait {FI_ISO_CELL} main+1 wait main+1 wait {FI_ISO_IS(1280)} {FI_ISO_CELL_BACK} s1 wait wait '
+             'poweroff', card={**FI_CARD, 'FILMISO.BIN': None}),
+        Boot(f'wait wait s1 wait wait {FI_FILM_2} {FI_ISO_IS(1194)} s1 wait wait poweroff', card=FI_LOW_CARD,
+             expect=[*P_ISO('80'), FI_LINE(r'1 set_iso=80 .*earlier_iso=100 ')]),
+        Boot(f'wait wait s1 wait wait {FI_ISO_IS(1280)} poweroff', card={'FILMISO.BIN': None},
+             expect=[*P_ISO('100'), FI_LINE(r'0 .*earlier_iso=none given_back=1 ')]),
+    ],
+    # ... a value that is not one of the camera's (1195, next to L80's 1194): the whole file is refused, ISO left alone
+    'film-iso-iso-outside-the-list-refused': [
+        Boot(f's1 wait wait {FI_FILM_2} {FI_ISO_IS(0)} s1 wait wait poweroff', card={**FI_CARD, 'FILMISO.BIN': 'FILMISO_OUT'},
+             expect=[*P_ISO('Auto'), FI_LINE(r'2 set_iso=none put_back=0 ')]),
+    ],
+    # ... a code file built for another firmware (its tag changed): refused, nothing of it runs, Set stays stock
+    'film-iso-code-file-of-another-firmware-refused': [
+        Boot(f's1 wait wait {FI_FILM_2} {FI_ISO_IS(0)} {FI_HOOK_STOCK} s1 wait wait poweroff',
+             card={**FI_CARD, 'CODE.BIN': 'ISOLOCK_OTHER'}, expect=[r'^film-iso: code=6 ']),
+    ],
+    # Peaking from the menu (peakmenu.s): the two MF Assist rows
+    # the rows as they come (Off, Off): the camera as stock, nothing of ours put in
+    'peaking-menu-off-as-stock': [
+        Boot(f'{PK_HELD(1)} {PK_STOCK} {PK_PA_STOCK} s1 wait wait wait', env=PK_ENV,
+             expect=[PK_LINE(0, 0, 0, 0, pa=(0, 0, r'\d+', 0, 0, 0))]),
+    ],
+    # OK steps a row in place, and both are kept over a power-off (the settings store)
+    'peaking-menu-rows-kept-over-a-power-off': [
+        PK_SET(2, 1),
+        Boot('wait wait s1 wait wait poweroff', expect=[PK_LINE(2, 1, 1, 0, 1, 0)]),
+    ],
+    # ... after the last value OK goes back to Off
+    'peaking-menu-ok-after-the-last-is-off': [
+        Boot(f'wait wait s1 wait wait {PK_ROWS(3, 2)} s1 wait wait poweroff',
+             expect=[PK_LINE(0, 0, 0, 0, pa=(0, 0, 0, 0, 0, 0))]),
+    ],
+    # nothing before the first shutter event (the start-up rule): the sites are stock until it, changed after
+    'peaking-hooks-wait-for-the-first-half-press': [
+        PK_SET(1, 0),
+        Boot(f'wait wait {PK_STOCK} {PK_PA_STOCK} s1 wait wait {PK_IN} {PK_PA_IN} poweroff', expect=[PK_LINE(1, 0, 1, 0)]),
+    ],
+    # Keep on: the camera does not stop peaking while the shutter is held half, and the button still ends it
+    'peaking-kept-at-the-half-press': [
+        PK_SET(1, 0),
+        Boot(f'{PK_HELD(0)} {PK_IN} delete wait wait s1 wait wait wait', env=PK_ENV, expect=[PK_LINE(1, 0, 1, 1)]),
+    ],
+    # ... and at the full press the camera's own code stops it (no power-off, no log: om-emu cannot finish the shot)
+    'peaking-stopped-at-the-full-press': [
+        PK_SET(1, 0),
+        Boot(f'{PK_HELD(0)[:-len(" s1:up wait wait")]} s2:down wait wait expect:count:{PK_STOP}=1', env=PK_ENV),
+    ],
+    # the camera's MF Assist > Peaking On is not our switch any more: with Keep on, peaking is kept, not hidden
+    'peaking-menu-camera-peaking-row-is-not-the-switch': [
+        Boot(PK_CAMERA_PEAKING_ON),
+        PK_SET(1, 0),
+        Boot(f'{PK_HELD(0)} {PK_IN} s1 wait wait wait', env=PK_ENV,     # kept at both half-presses
+             expect=[PK_LINE(1, 0, 1, 2, 0, 0)]),
+    ],
+    # Half-press only: the button's peaking is hidden at once, the half-press shows it (startPeaking clears bit 16)
+    'peaking-only-hidden-at-the-button-shown-at-the-half-press': [
+        PK_SET(2, 0),
+        Boot(f'{PK_ARMED} count:{PK_CLEAR_16}:10 wait expect:count:{PK_CLEAR_16}=0 s1:down wait wait '
+             f'expect:count:{PK_CLEAR_16}=1 s1:up wait wait s1 wait wait wait', env=PK_ENV,
+             expect=[PK_LINE(2, 0, 1, 0, 1, 2)]),
+    ],
+    # ... and the release hides it again: one stopPeaking at the release, none while the shutter is held half
+    'peaking-only-hidden-again-at-the-release': [
+        PK_SET(2, 0),
+        Boot(f'{PK_ARMED} count:{PK_STOP}:* s1:down wait wait expect:count:{PK_STOP}=0 s1:up wait wait '
+             f'expect:count:{PK_STOP}=1', env=PK_ENV),
+    ],
+    # ... and the full press stops it
+    'peaking-only-stopped-at-the-full-press': [
+        PK_SET(2, 0),
+        Boot(f'{PK_ARMED} count:{PK_STOP}:* s1:down wait wait expect:count:{PK_STOP}=0 s2:down wait wait '
+             f'expect:count:{PK_STOP}=1', env=PK_ENV),
+    ],
+    # PEAK shows while the button's peaking is on, and goes when the button switches it off
+    'peaking-icon-shown-while-peaking-is-on': [
+        PK_SET(1, 0),
+        Boot(f'{PK_ARMED} wait expect:pxdiff:{PK_PIN} delete wait wait wait expect:pxsame:{PK_PIN} s1 wait wait wait',
+             env=PK_ENV),
+    ],
+    # ... not with the first row Off
+    'peaking-icon-not-when-the-row-is-off': [
+        Boot(f'{PK_ARMED} wait expect:pxsame:{PK_PIN} s1 wait wait wait', env=PK_ENV),
+    ],
+    # ... and with Half-press only it shows while peaking is hidden, held half and after the release
+    'peaking-icon-shown-while-peaking-is-hidden': [
+        PK_SET(2, 0),
+        Boot(f'{PK_ARMED} wait expect:pxdiff:{PK_PIN} s1:down wait wait expect:pxdiff:{PK_PIN} s1:up wait wait '
+             f'expect:pxdiff:{PK_PIN} delete wait wait wait expect:pxsame:{PK_PIN}', env=PK_ENV),
+    ],
+    # Stays on: the button's peaking comes back once the shooting screen is back (not while the menu is open)
+    'peaking-always-on-back-after-the-menu': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} {PK_PA_IN} menu wait wait {PK_OFFNOW} menu wait wait {PK_ONNOW} {PK_END}',
+             env=PK_ENV, expect=[PK_LINE(1, 1, 1, 1, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    # ... nor while the super control panel is open; back once it closes
+    'peaking-always-on-back-after-the-panel': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} ok wait wait {PK_OFFNOW} ok wait wait {PK_OFFNOW} ok wait wait {PK_ONNOW} {PK_END}',
+             env=PK_ENV, expect=[PK_LINE(1, 1, 1, 1, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    # ... after a turn of the mode dial (P -> M) and after the lens is taken off
+    'peaking-always-on-back-after-the-mode-dial': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} mode:9 wait wait wait {PK_ONNOW} {PK_END}', env=PK_ENV,
+             expect=[PK_LINE(1, 1, 1, 1, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    'peaking-always-on-back-after-a-lens-change': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} lenslock wait wait wait {PK_ONNOW} {PK_END}', env=PK_ENV,
+             expect=[PK_LINE(1, 1, 1, 0, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    # the button's off is the user's: it stays off through the menu and a half-press
+    'peaking-always-on-button-off-stays-off': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} delete wait wait {PK_OFFNOW} menu wait wait menu wait wait {PK_OFFNOW} s1 wait wait wait '
+             f'{PK_OFFNOW} {PK_END}', env=PK_ENV, expect=[PK_LINE(1, 1, 1, 0, pa=(1, 0, 0, 0, 0, 1))]),
+    ],
+    # photo modes only: not in video (back once the switch is on photo again), not in B
+    'peaking-always-on-not-in-video': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} pset:1 wait wait wait {PK_OFFNOW} pset:2 wait wait wait {PK_ONNOW}', env=PK_ENV),
+    ],
+    'peaking-always-on-not-in-b': [
+        PK_SET(1, 1),
+        Boot(f'{PK_ARMED} mode:8 wait wait wait {PK_OFFNOW} {PK_END}', env=PK_ENV,
+             expect=[PK_LINE(1, 1, 1, 0, pa=(1, 1, 0, 0, 0, 0))]),
+    ],
+    # power-on with a lens without contacts: on at the first half-press (nothing of ours before it)
+    'peaking-always-on-at-power-on-with-a-manual-lens': [
+        PK_SET(1, 1),
+        Boot(f'wait wait lenslock wait wait menu wait wait menu wait wait {PK_OFFNOW} {PK_PA_STOCK} s1 wait wait {PK_PA_IN} '
+             f'{PK_ONNOW} {PK_END}', env=PK_ENV, expect=[PK_LINE(1, 1, 1, 0, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    # ... and not with an electronic lens
+    'peaking-always-on-not-at-power-on-with-an-af-lens': [
+        PK_SET(1, 1),
+        Boot(f'wait wait s1 wait wait {PK_PA_IN} menu wait wait menu wait wait {PK_OFFNOW} {PK_END}',
+             env=PK_ENV, expect=[PK_LINE(1, 1, 1, 0, pa=(1, 0, 0, 0, 0, 0))]),
+    ],
+    # the second row Off: the menu ends the button's peaking, as stock
+    'peaking-always-on-needs-its-row': [
+        PK_SET(1, 0),
+        Boot(f'{PK_ARMED} menu wait wait menu wait wait {PK_OFFNOW} {PK_END}', env=PK_ENV,
+             expect=[PK_LINE(1, 0, 1, 0, pa=(1, 0, 0, 0, 0, 0))]),
+    ],
+    # ... and on by itself with the first row Off (the half-press then as stock: peaking stopped while held)
+    'peaking-always-on-without-the-first-row': [
+        PK_SET(0, 1),
+        Boot(f'{PK_HELD(1)} menu wait wait {PK_OFFNOW} menu wait wait {PK_ONNOW} {PK_END}', env=PK_ENV,
+             expect=[PK_LINE(0, 1, 1, 0, pa=(1, 1, 3, 1, 0, 0))]),
+    ],
+    # menu-order: on the Halation page the front dial steps the Radius (Medium as built -> Tight, no step past it); a
+    # Film Grain strength set after it keeps the radius (gs_wr / rz_gk), and the radius set back to Medium keeps the
+    # grain (rz_wr); all kept over a power-off.
     'halation-radius-row-kept-with-grain': [
-        Boot(f's1 wait wait {OPEN_RADIUS}' + ' right wait' * 2 + ' down wait right wait right wait'
-             ' menu wait wait s1 wait wait poweroff', expect=[RADIUS_LINE('Medium'), GRAIN_2_MEDIUM]),
-        Boot('wait wait s1 wait wait poweroff', expect=[RADIUS_LINE('Medium'), GRAIN_2_MEDIUM]),
-        Boot(f'wait wait s1 wait wait {OPEN_RADIUS}' + ' left wait' * 2 + ' menu wait wait s1 wait wait poweroff',
-             expect=[RADIUS_LINE('Bloom'), GRAIN_2_MEDIUM]),
+        Boot(f's1 wait wait {OPEN_HALATION} sub+1 wait sub+1 wait down wait main+1 wait main+1 wait'
+             ' menu wait wait s1 wait wait poweroff', expect=[RADIUS_LINE('Tight'), GRAIN_2_MEDIUM]),
+        Boot('wait wait s1 wait wait poweroff', expect=[RADIUS_LINE('Tight'), GRAIN_2_MEDIUM]),
+        Boot(f'wait wait s1 wait wait {OPEN_HALATION} sub-1 wait menu wait wait s1 wait wait poweroff',
+             expect=[RADIUS_LINE('Medium'), GRAIN_2_MEDIUM]),
+    ],
+    # One films file (filmsfile.s): OM3MOD/FILMS.BIN holds the films' card files as parts. A part is read as
+    # its own file would be; it wins over that file; a name FILMS.BIN does not hold, or a FILMS.BIN that is not one,
+    # leaves the card's own file as before.
+    'films-file-carries-the-looks': [
+        Boot(BOOT1_ASSIGN_C1),
+        Boot('wait wait s1 wait wait poweroff', expect=[NEW_SET_LINE(20)], card={'LOOKS.BIN': None, 'FILMS.BIN': 'FILMS_B'}),
+        Boot('wait wait s1 wait wait poweroff', expect=[r'^new-films: sets=0 ']),
+    ],
+    'films-file-wins-over-its-own-file': [
+        Boot(BOOT1_ASSIGN_C1),
+        Boot('wait wait s1 wait wait poweroff', expect=[r'^new-films: sets=0 '],
+             card={'LOOKS.BIN': 'LOOKS_B', 'FILMS.BIN': 'FILMS_SAME'}),
+    ],
+    'films-file-carries-the-curves': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': None, 'FILMS.BIN': 'FILMS_CURVES_A'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1)]),
+    ],
+    'films-file-without-a-part-leaves-its-own-file': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A', 'FILMS.BIN': 'FILMS_SAME'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1)]),
+    ],
+    'films-file-not-one-is-left-alone': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': None, 'FILMS.BIN': 'FILMS_NOT'},
+             expect=[FILM_2_LINE, *ck_line('no', 'none', 0, 15, 0)]),
+    ],
+    'films-file-carries-the-film-iso': [
+        Boot(f's1 wait wait {FI_FILM_2} s1 wait wait poweroff', card={**FI_CARD, 'FILMISO.BIN': None, 'FILMS.BIN': 'FILMS_ISO_A'},
+             expect=[*P_ISO('800')]),
+    ],
+    # Channel Swap: the row writes COLOR 1's swap, kept over a power cycle, back to Off
+    'channel-swap-row-kept': [
+        Boot(f's1 wait wait {OPEN_SWAP} right wait right wait menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('R-G')]),
+        Boot('wait wait s1 wait wait poweroff', expect=[SWAP_LINE('R-G')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP}' + ' right wait' * 4 + ' menu wait wait s1 wait wait poweroff',
+             expect=[SWAP_LINE('BRG')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP}' + ' left wait' * 6 + ' menu wait wait s1 wait wait poweroff',
+             expect=[SWAP_LINE('Off')]),
+    ],
+    # Channel Swap: the swap leaves the film's curves following CURVES.BIN as they were (the flags' other bits);
+    # Channel Swap: with a file, a swap set by hand makes the mix (which carries the swap) the user's own, so a new
+    # file's mix does not reach COLOR 1 ("changed") until the film is picked again or the Mix row is reset
+    'channel-swap-keeps-the-curves-file-flags': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('Off')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} right wait right wait menu wait wait s1 wait wait poweroff',
+             expect=[*ck_line('yes', 'the same', 20, 15, 1), SWAP_LINE('R-G')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_B'},
+             expect=[*ck_line('yes', 'taken', 20, 14, 1), SWAP_LINE('R-G')]),
+    ],
+    # Channel Swap: a CURVES.BIN v2 entry's byte 19 gives its film's Channel Swap; it follows the file (with the
+    # mix) until set on the camera, then stays the user's own
+    'channel-swap-follows-the-film': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_SWAP'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('R-G')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('Off')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_SWAP'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('R-G')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} right wait menu wait wait s1 wait wait poweroff',
+             expect=[*ck_line('yes', 'the same', 20, 15, 1), SWAP_LINE('G-B')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('G-B')]),
+    ],
+    # Black and white: B&W is the second choice, and brings up Color Filter; its filter and level (the front and rear dial)
+    # are kept over a power cycle, and while another choice is on
+    'channel-swap-bw-row-kept': [
+        Boot(f's1 wait wait {OPEN_SWAP} right wait menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('B&W')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} down wait sub-1 wait sub-1 wait main+1 wait menu wait wait s1 wait wait poweroff',
+             expect=[SWAP_LINE('B&W Orange +3')]),
+        Boot('wait wait s1 wait wait poweroff', expect=[SWAP_LINE('B&W Orange +3')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} right wait menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('R-G')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} left wait menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('B&W Orange +3')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} left wait menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('Off')]),
+    ],
+    # Color Filter is under Color Channels only on B&W, at once and with the cursor where it was (the page under the row:
+    # its title "Color Filter", none on WB Compensation's)
+    'color-filter-row-only-on-bw': [
+        Boot(f'{PM_OPEN} {PM_DOWN("Channel Swap")} down wait expect:noink:{FILTER_TITLE} up wait right wait down wait '
+             f'expect:ink:{FILTER_TITLE} up wait right wait down wait expect:noink:{FILTER_TITLE} poweroff'),
+    ],
+    # The COLOR's filter and level never reach MONO 1's own (settings 1007 and 1012, None and +2), nor MONO 1's the COLOR's
+    'color-filter-leaves-mono-alone': [
+        Boot(f's1 wait wait {OPEN_SWAP} {BW_YELLOW} main+1 wait expect:val:1007=0 expect:val:1012=2 menu wait wait '
+             's1 wait wait cdial:0 wait wait ok wait ok wait ok wait down wait sub-1 wait sub-1 wait sub-1 wait main-1 wait '
+             'expect:val:1007=3 expect:val:1012=1 menu wait wait s1 wait wait poweroff', expect=[SWAP_LINE('B&W Yellow +3')]),
+    ],
+    # #252: the Shading row's left cell and slider dot follow its value (the camera reads setting 1016 for both; Color
+    # Filter answered it with the filter on COLOR 1-4)
+    'shading-cell-and-slider-follow-the-value': [
+        Boot(f's1 wait wait {OPEN_SHADING} {SHADING_SHOWS(0)}' + ' left wait' * 5 + f' expect:val:912=-5 {SHADING_SHOWS(-5)}' +
+             ' right wait' * 10 + f' expect:val:912=5 {SHADING_SHOWS(5)} poweroff'),
+    ],
+    # ... and with a Color Filter on, Shading does not show the filter's number (Yellow is 1)
+    'shading-does-not-show-the-color-filter': [
+        Boot(f's1 wait wait {OPEN_SWAP} {BW_YELLOW} {PM_MOVE("Channel Swap", "Shading")} wait expect:val:912=0 '
+             f'{SHADING_SHOWS(0, 1)} poweroff'),
+    ],
+    # OK held on Color Filter gives None and the level +2, and leaves B&W on; the row's '*' comes and goes with it
+    'color-filter-star-and-reset': [
+        Boot(f'{PM_OPEN} {PM_DOWN("Channel Swap")} right wait down wait expect:noink:{FILTER_STAR_BOX} sub-1 wait main+1 wait '
+             f'expect:ink:{FILTER_STAR_BOX} hold:ok wait wait expect:noink:{FILTER_STAR_BOX} menu wait wait s1 wait wait poweroff',
+             expect=[SWAP_LINE('B&W')]),
+    ],
+    # The filter kept while another choice is on is no change: no '*' on the row or on COLOR 1
+    'color-filter-kept-on-off-is-no-change': [
+        Boot(f'{PM_OPEN} {PM_DOWN("Channel Swap")} {BW_YELLOW} up wait left wait expect:noink:{STAR_BOX("Channel Swap")} '
+             f'{CV_SLOT1(1, "01")} {PM_MOVE("Channel Swap", "Picture Mode")} {PM_AS_MADE} poweroff'),
+    ],
+    # On a film the reset gives the film's own filter and level (cf_deft), not None
+    'color-filter-reset-goes-back-to-the-film': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff',
+             card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_SWAP_BW_LEVEL'}, expect=[SWAP_LINE('B&W Magenta +3')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} down wait expect:noink:{FILTER_STAR_BOX} main-1 wait sub-1 wait '
+             f'expect:ink:{FILTER_STAR_BOX} hold:ok wait wait expect:noink:{FILTER_STAR_BOX} menu wait wait '
+             's1 wait wait poweroff', expect=[SWAP_LINE('B&W Magenta +3')]),
+    ],
+    # Black and white: a CURVES.BIN v2 entry's byte 19 = 9 gives its film B&W Red at the level +2, 0x1c Magenta +3; a
+    # filter changed on the camera is then the user's own
+    'channel-swap-bw-follows-the-film': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_SWAP_BW'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('B&W Red +2')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_SWAP_BW_LEVEL'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), SWAP_LINE('B&W Magenta +3')]),
+        Boot(f'wait wait s1 wait wait {OPEN_SWAP} down wait main-1 wait menu wait wait s1 wait wait poweroff',
+             expect=[*ck_line('yes', 'the same', 20, 14, 1), SWAP_LINE('B&W Magenta +2')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN'},
+             expect=[*ck_line('yes', 'taken', 20, 14, 1), SWAP_LINE('B&W Magenta +2')]),
+    ],
+    'channel-swap-out-of-range-not-valid': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff',
+             card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_SWAP_BAD'},
+             expect=[FILM_2_LINE, *ck_line('no', 'not valid', 0, 15, 0), SWAP_LINE('Off')]),
+        *(Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': f},
+               expect=[*ck_line('no', 'not valid', 0, 15, 0), SWAP_LINE('Off')]) for f in ('CURVES_SWAP_BAD_2', 'CURVES_SWAP_BAD_3')),
     ],
     'curves-file-kept-in-camera': [
         Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
@@ -1221,6 +3648,50 @@ TESTS = {
         Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
              expect=[*ck_line('yes', 'taken', 20, 14, 1)]),
     ],
+    # #125: a card whose CURVES.BIN matches none of the camera's films (another card's standard pair) is not taken:
+    # the copy in M and the films' built-ins stay (on v0.41-beta4 it was taken, 0 films matched, the built-ins went
+    # flat); a matching new file is still taken afterwards
+    'curves-file-matching-no-film-not-taken': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1)]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_NONE'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'matches no film, the copy kept',
+                                           20, 15, 1)]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
+             expect=[*ck_line('yes', 'the same', 20, 15, 1)]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_B'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1)]),
+    ],
+    # #125, what stays: a new pair (a film set the camera never had and its CURVES.BIN) is taken, matched against the
+    # new films (all 20; 16 against the old ones)
+    'curves-file-of-a-new-film-set-taken': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_A'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1)]),
+        Boot('wait wait s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_WB', 'CURVES.BIN': 'CURVES_WB'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1)]),
+    ],
+    # card grain (owner, 2026-12-01: LookLab's export lost the grain): a CURVES.BIN v2 entry's G gives its film's Film
+    # Grain strength, Grain Size and Halation Radius; they follow the file (a v1 file: the level's grain, Medium,
+    # Bloom) until changed on the camera, then stay the user's own
+    'curves-file-grain-and-radius-follow-the-film': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff', card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_GRAIN'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1), GRAIN_LINE('4 Coarse'), RADIUS_LINE('Wide')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN_A'},
+             expect=[FILM_2_LINE, *ck_line('yes', 'taken', 20, 15, 1), GRAIN_LINE('5 Medium'), RADIUS_LINE('Medium')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), GRAIN_LINE('4 Coarse'), RADIUS_LINE('Wide')]),
+        Boot(f'wait wait s1 wait wait {OPEN_HALATION} sub+1 wait down wait main-1 wait menu wait wait s1 wait wait poweroff',
+             expect=[GRAIN_LINE('3 Coarse'), RADIUS_LINE('Medium')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN_A'},
+             expect=[*ck_line('yes', 'taken', 20, 15, 1), GRAIN_LINE('3 Coarse'), RADIUS_LINE('Medium')]),
+    ],
+    'curves-file-grain-out-of-range-not-valid': [
+        Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff',
+             card={'LOOKS.BIN': 'LOOKS_GRAIN', 'CURVES.BIN': 'CURVES_GRAIN_BAD'},
+             expect=[FILM_2_LINE, *ck_line('no', 'not valid', 0, 15, 0), GRAIN_LINE('5 Medium'), RADIUS_LINE('Medium')]),
+        Boot('wait wait s1 wait wait poweroff', card={'CURVES.BIN': 'CURVES_GRAIN_V1'},
+             expect=[*ck_line('no', 'not valid', 0, 15, 0), GRAIN_LINE('5 Medium')]),
+    ],
     'curves-file-none-or-not-valid': [
         Boot(f's1 wait wait {PICK_FILM_2} s1 wait wait poweroff',
              expect=[FILM_2_LINE, *ck_line('no', 'none', 0, 15, 0)]),
@@ -1229,13 +3700,137 @@ TESTS = {
     ],
     'card-edits-and-bundles-unused-with-films-in-camera': [
         Boot('s1 wait wait poweroff'),
-        Boot('wait wait s1 wait wait poweroff', card={'BUNDLES.BIN': 'BUNDLES_HUE', 'EDITS.BIN': 'EDITS_EMPTY'},
-             expect=CARD_FILES_UNUSED_LINES),
+        Boot('wait wait s1 wait wait s1 wait wait poweroff',
+             card={'BUNDLES.BIN': 'BUNDLES_HUE', 'EDITS.BIN': 'EDITS_EMPTY'}, expect=CARD_FILES_UNUSED_LINES),
         Boot('wait wait s1 wait wait poweroff', card={'DEBUG.TXT': None}, no_log=True, watch=CARD_FILE_READS,
              hits=no_card_file_reads),
     ],
     'grid-row-gives-the-bottom-bar-back': [
         Boot(GRID_ROW_AND_BACK),
+    ],
+    'tone-page-front-dial-picks-the-point-rear-moves-it': [
+        Boot(FIVE_POINT_PAGE),
+    ],
+    'tone-page-back-on-returning-to-the-row': [
+        Boot(FIVE_POINT_LEAVES),
+    ],
+    'tone-page-header-in-the-cameras-places': [
+        Boot(FIVE_POINT_HEADER),
+    ],
+    'five-point-curve-star-only-when-changed-from-the-film': [
+        Boot(FIVE_POINT_STAR(newest_looks().read_bytes())),
+    ],
+    'five-point-curve-star-without-a-film-is-any-value-set': [
+        Boot(FIVE_POINT_STAR_NO_FILM),
+    ],
+    'five-point-curve-reset-goes-back-to-the-film': [
+        Boot(FIVE_POINT_RESET(newest_looks().read_bytes())),
+    ],
+    'five-point-curve-reset-of-blacks-whites-goes-back-to-the-film': [
+        Boot(FIVE_POINT_RESET_BW(newest_looks().read_bytes())),
+    ],
+    'five-point-curve-reset-without-a-film-gives-0': [
+        Boot(FIVE_POINT_RESET_NO_FILM),
+    ],
+    'color-star-and-reset-count-color-mix': [Boot(PROFILE_STAR('Color Mix', 'main+1 wait', 'main-1 wait'))],
+    'color-star-and-reset-count-rgb-curves': [
+        Boot(PROFILE_STAR('Highlight & Shadow', 'info wait main+1 wait', 'info wait main-1 wait')),
+    ],
+    'color-star-and-reset-count-channel-swap': [Boot(PROFILE_STAR('Channel Swap', 'right wait', 'left wait'))],
+    'color-star-and-reset-count-grain-size': [Boot(PROFILE_STAR('Film Grain', 'sub-1 wait', 'sub+1 wait'))],
+    'color-star-and-reset-count-halation-radius': [Boot(PROFILE_STAR('Halation', 'sub-1 wait', 'sub+1 wait'))],
+    'color-star-and-reset-count-color-mix-on-color-4': [Boot(COLOR4_STAR)],
+    'color-own-star-counts-color-mix-while-a-film-is-on': [Boot(OWN_STAR_WITH_A_FILM_ON)],
+    'color-own-star-off-while-a-film-is-on': [Boot(NO_OWN_STAR_WITH_A_FILM_ON)],
+    'color-reset-clears-the-curves-record': [Boot(PROFILE_RESET)],
+    'curves-reset-on-tone-resets-all-curves': [Boot(CURVES_RESET(0))],
+    'curves-reset-on-red-resets-all-curves': [Boot(CURVES_RESET(1))],
+    'curves-reset-on-green-resets-all-curves': [Boot(CURVES_RESET(2))],
+    'curves-reset-on-blue-resets-all-curves': [Boot(CURVES_RESET(3))],
+    'curves-reset-on-red-with-only-tone-changed': [Boot(CURVES_RESET_ONLY_TONE)],
+    'curves-reset-then-a-dial-with-ok-held-leaves-tone': [Boot(CURVES_RESET_THEN_DIAL)],
+    'curves-reset-guide-counts-all-curves': [Boot(CURVES_GUIDE_SHARED)],
+    'curves-reset-keeps-color-mix-and-the-bw-filter': [Boot(CURVES_RESET_KEEPS)],
+    'film-reset-keeps-the-colors-own-settings': [Boot(FILM_RESET_KEEPS_OWN)],
+    'curves-reset-goes-back-to-the-film': [
+        Boot(CURVES_RESET_FILM(newest_looks().read_bytes()), card={'CURVES.BIN': 'CURVES_F1'}),
+    ],
+    'five-point-curve-guide-key-is-the-cameras-size': [
+        Boot(FIVE_POINT_GUIDE_KEY),
+    ],
+    'tone-page-guide-reads-tone': [
+        Boot(FIVE_POINT_GUIDE_NAMES),
+    ],
+    'five-point-curve-draws-blacks-as-the-camera-applies-them': [
+        Boot(FIVE_POINT_BLACKS_AS_APPLIED),
+    ],
+    'mix-page-dots-follow-the-dials-and-info': [
+        Boot(MIX_DOTS_FOLLOW),
+    ],
+    'mix-page-wheel-ends-with-the-page': [
+        Boot(MIX_DOTS_LEAVE),
+    ],
+    'mix-page-titled-color-mix': [
+        Boot(MIX_TITLE),
+    ],
+    'mix-page-own-layer-clear-over-the-wheel': [
+        Boot(MIX_LAYER_CLEAR),
+    ],
+    'mix-page-guide-names-the-colour': [
+        Boot(MIX_GUIDE_COLOUR),
+    ],
+    'mix-page-letter-alone-in-the-header': [
+        Boot(MIX_LETTER),
+    ],
+    'curve-pages-letter-alone-in-the-header': [
+        Boot(CURVES_LETTER),
+    ],
+    'curve-pages-guide-names-the-colour': [
+        Boot(CURVES_GUIDE_COLOUR),
+    ],
+    'curve-pages-titled-curves': [
+        Boot(CURVES_TITLE),
+    ],
+    # camera test 2 of #152 (owner, 2026-12-13): on the camera the Curves title was cut to the guide's stock 50 rows.
+    # cv_gfd finds the guide picture's object near its frame's (om-emu: at 0x1a0) and grows it; its debug log line.
+    # camera test 3 (2026-12-13): the camera never looks the guide frame up (frame lookups 0), so the guide picture's
+    # own lookup (16247 / 16248) finds the object in the caller's frame (cv_gpd; om-emu: frame word 48).
+    'curves-title-guide-found-at-its-own-lookup': [
+        Boot(HS_ROW + 'info wait wait s1 wait wait',
+             expect=[r'^curves-title-guide: lookups=[1-9]\d* last_return=[0-9A-Fa-f]{8} found=[1-9]\d* '
+                     r'frame_word=\d+ at=6[0-3][0-9A-Fa-f]{6} grown=\d+ put_back=\d+ not_found=0 ']),
+    ],
+    'curves-title-guide-object-found-and-grown': [
+        Boot(HS_ROW + 'wait s1 wait wait',
+             expect=[r'^curves-title: lookups=[1-9]\d* other_caller=\d+ last_caller=[0-9A-Fa-f]{8} '
+                     r'found=[1-9]\d* offset=000001[Aa]0 grown=[1-9]\d* put_back=\d+ not_found=0 ']),
+    ],
+    'curve-pages-share-the-grid-and-grey-points': [
+        Boot(CURVES_GRID),
+    ],
+    'tone-page-end-dot-drawn-whole-over-the-edge': [
+        Boot(TONE_END_DOT_WHOLE),
+    ],
+    'tone-page-black-dot-slides-along-the-bottom': [
+        Boot(TONE_BLACK_DOT_SLIDES),
+    ],
+    'tone-page-white-dot-slides-along-the-top': [
+        Boot(TONE_WHITE_DOT_SLIDES),
+    ],
+    'rgb-page-black-dot-slides-along-the-bottom': [
+        Boot(RGB_BLACK_DOT_SLIDES),
+    ],
+    'tone-page-draws-whites-at-the-curve-end': [
+        Boot(FIVE_POINT_WHITES_DRAWN),
+    ],
+    'tone-curve-info-steps-through-the-rgb-colours': [
+        Boot(TONE_CURVE_STEPS),
+    ],
+    'tone-curve-rgb-pages-tinted-toward-the-colour': [
+        Boot(TONE_CURVE_TINT),
+    ],
+    'tone-curve-star-counts-the-rgb-curves': [
+        Boot(TONE_CURVE_STAR),
     ],
     'wb-to-highlight-shadow-sets-the-scene-in-the-row-refresh': [
         Boot(WB_HS_SWITCH, watch=SCENE_IN_UPDATE, hits=no_scene_set_in_update),
@@ -1248,12 +3843,112 @@ TESTS = {
              tids=True, hits=log_written_off_the_shutter_task),
     ],
     'debug-log-times-the-shutter-events-and-writes': [
-        Boot('s1 wait wait s1 wait wait s1 wait wait poweroff', expect=[DEBUG_LOG_RELEASES_ONLY, SHOT_TIMING_LINE],
+        Boot('s1 wait wait s1 wait wait s1 wait wait poweroff', expect=[DEBUG_LOG_RELEASES_ONLY, *SHOT_TIMING_LINES],
              watch=SHOT_TIMING, tids=True, hits=shot_timing_measured),
     ],
+    'debug-log-keeps-32-events-with-times': [        # 17 clicks: 33 events (the first half-press is not logged)
+        Boot('s1 wait wait ' * 17 + 'poweroff', expect=[r'^log: .* events=33 '], lines=last_32_events),
+    ],
+    'debug-log-first-says-card-files-not-checked': [   # the writer checks the card files after the first log
+        Boot('s1 wait wait poweroff', expect=[r'^OK no warnings yet, card files not checked$', r'^card-files: match=-'],
+             reject=[r'^OK no warnings$']),
+        Boot('wait wait s1 wait wait s1 wait wait poweroff', expect=[r'^OK no warnings$', r'^card-files: match=yes']),
+    ],
     'debug-log-off-writes-no-log': [
-        Boot('s1 wait wait s1 wait wait s1 wait wait poweroff', card={'DEBUG.TXT': None}, no_log=True, watch=LOG_GATE,
-             hits=card_gate_first_event_only),
+        Boot('s1 wait wait s1 wait wait s1 wait wait poweroff', card={'DEBUG.TXT': None}, no_log=True, prev=False,
+             watch=LOG_GATE, hits=card_gate_first_event_only),
+    ],
+    'debug-log-keeps-the-previous-power-on': [
+        Boot('s1 wait wait s1 wait wait poweroff', keep_log=True, prev=False),
+        Boot('wait wait s1 wait wait s1 wait wait poweroff', keep_log=True, prev=1),
+        Boot('wait wait s1 wait wait s1 wait wait s1 wait wait poweroff', keep_log=True, prev=2),
+    ],
+    'debug-log-kept-once-in-the-writer-task': [
+        Boot('s1 wait wait s1 wait wait poweroff', keep_log=True),
+        Boot('wait wait s1 wait wait s1 wait wait s1 wait wait poweroff', prev=1, watch=('fopen',), tids=True,
+             hits=log_kept_once_by_the_writer),
+    ],
+    'debug-log-shorter-old-log-padded': [
+        Boot('s1 wait wait s1 wait wait poweroff', card={'CADLOG.TXT': 'LOG_SHORT'}, prev='LOG_SHORT'),
+    ],
+    'debug-log-previous-kept-when-no-event': [
+        Boot('s1 wait wait s1 wait wait poweroff', keep_log=True, prev=False),
+        Boot('wait wait s1 wait wait s1 wait wait poweroff', keep_log=True, prev=1),
+        Boot('wait wait poweroff', keep_log=True, prev=1),
+    ],
+    # COLOR names: typed on the camera, Picture Mode's title from then on, also after a power-off.
+    'color-name-is-kept-and-shown': [
+        Boot(f'{TYPE_COLOR_1} expect:mem:{CN_M:x}=71710000 {MENU_OUT} {TITLE_IS_QQ} poweroff'),
+        Boot(f's1 wait wait {TITLE_IS_QQ} poweroff'),
+    ],
+    # The same keyboard edits C1's own name: neither one's touches the other's.
+    'color-name-and-custom-mode-names-stay-apart': [Boot(COLOR_NAME_LEAVES_C1)],
+    'color-name-menu-key-cancels': [
+        Boot(f's1 wait wait {NAME_COLOR_1} {KB_Q} menu wait wait expect:mem:{CN_M:x}=0000 {MENU_OUT} poweroff'),
+    ],
+    'color-name-deleted-gives-the-cameras-title': [
+        Boot(f'{TYPE_COLOR_1} expect:mem:{CN_M:x}=7171 ok wait' + ' delete wait' * 3 +
+             f' {KB_DOWN} {KB_DOWN} {KB_DOWN} {KB_LEFT} ok wait wait expect:mem:{CN_M:x}=0000 {MENU_OUT} {NO_NAME_SHOWN} poweroff'),
+    ],
+    'color-name-gives-way-to-a-film': [
+        Boot(f'{TYPE_COLOR_1} expect:mem:{CN_M:x}=7171 {MENU_OUT} {ON_FILM} {NO_NAME_SHOWN} poweroff'),
+    ],
+    # End while the camera saves its settings (UB_BUSY): the name goes into them at the next shooting-screen update.
+    'color-name-waits-for-the-cameras-own-save': [
+        Boot(f's1 wait wait {NAME_COLOR_1} {KB_Q} down down left wait poke:{{UB_BUSY}}=01 ok wait expect:mem:{CN_M:x}=0000 '
+             f'poke:{{UB_BUSY}}=00 {MENU_OUT} expect:mem:{CN_M:x}=7100 poweroff'),
+    ],
+    # INFO on Picture Mode's COLOR row opens the same keyboard; End and MENU come back to Picture Mode.
+    'color-name-info-on-the-color-row': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} ok wait atmem:{{cn_ttr}}:a0=710071000000 {KB_END} '
+             f'expect:atmem expect:mem:{CN_M:x}=71710000 {PICTURE_MODE} down wait up wait {PICTURE_MODE} '
+             f's1 wait wait {SHOOTING} poweroff'),
+    ],
+    'color-name-info-menu-key-cancels': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} menu wait expect:mem:{CN_M:x}=0000 {PICTURE_MODE} '
+             f's1 wait wait {SHOOTING} poweroff'),
+    ],
+    # That keyboard sits on Picture Mode's state, so the keys the state treats its own way are covered one by one.
+    # Delete (cn_del): two q typed, one press deletes one, End keeps "q".
+    'color-name-info-delete-key-deletes': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} ok wait delete wait {KB_END} expect:mem:{CN_M:x}=71000000 '
+             f'{PICTURE_MODE} s1 wait wait {SHOOTING} poweroff'),
+    ],
+    'color-name-info-half-press-leaves': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} s1 wait wait {SHOOTING} expect:mem:{CN_M:x}=0000 poweroff'),
+    ],
+    'color-name-info-mode-dial-leaves': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} mode:3 wait wait {SHOOTING} expect:mem:{CN_M:x}=0000 '
+             's1 wait wait poweroff'),
+    ],
+    # The power switch reaches the camera's shutdown screen. The run ends there: om-emu's poweroff token calls the
+    # shutdown itself, past the key's event, and it cannot idle on far past this screen (the RAM log's NAND write).
+    'color-name-info-power-switch-leaves': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} sw:power=1 wait end:gui:ID_ST_BLACK_SCREEN'),
+    ],
+    # With no keyboard up, Delete in Picture Mode is still the camera's (its handler 0x6125c7a7).
+    'color-name-delete-without-the-keyboard-is-the-cameras': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} count:6125c7a7:* delete wait expect:count:6125c7a7=1 {PICTURE_MODE} '
+             f's1 wait wait {SHOOTING} poweroff'),
+    ],
+    # OK held on End is not Picture Mode's held OK, which resets the COLOR profile (stock 0x611c29ad, RSI_111).
+    'color-name-info-end-held-resets-nothing': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} info wait {KB_Q} down down left wait count:{{RSI_111}}:* hold:ok wait '
+             f'expect:count:{{RSI_111}}=0 expect:mem:{CN_M:x}=7100 {PICTURE_MODE} hold:ok wait '
+             f'expect:count:{{RSI_111}}=1 poweroff'),
+    ],
+    # Only that row of a COLOR without a film: INFO elsewhere is as before, and the "Name [INFO]" hint is not shown.
+    'color-name-info-only-without-a-film': [
+        Boot(f's1 wait wait {CN_PICTURE_MODE} count:{{cn_swap}}:* down wait info wait expect:count:{{cn_swap}}=0 '
+             f'up wait info wait expect:count:{{cn_swap}}=1 menu wait expect:count:{{cn_swap}}=2 poweroff'),
+        Boot(f's1 wait wait {ON_FILM} count:{{cn_swap}}:* count:{{cn_hint}}:* {CN_PICTURE_MODE} info wait '
+             f'expect:count:{{cn_swap}}=0 expect:count:{{cn_hint}}=0 {PICTURE_MODE} poweroff'),
+    ],
+    # The "Name [INFO]" hint is drawn to match the camera's: its white key 60 px wide (x 614..673, rgbpics.name_hint),
+    # and no box around it, as "Reset [OK Hold]" shows none there on the camera (owner, 0.42-nh1).
+    'color-name-hint-has-the-cameras-key': [
+        Boot(f'{PM_OPEN} expect:pxdiff:613,415,614,415 expect:pxsame:614,398,673,398 expect:pxdiff:673,415,674,415 '
+             f'expect:noink:513,388,692,391 poweroff'),
     ],
     'noise-filter-row-follows-the-camera-setting': [
         Boot(NOISE_FILTER_OFF_ROW),
@@ -1271,9 +3966,16 @@ TESTS = {
              ' expect:count:{cm_hp}=1 s1 wait wait poweroff'),
     ],
     # border preview: with no Border on any COLOR, the grid read (bl_gv) asks the GUI for no picture mode (111): a
-    # menu open and close makes the camera's own 25 reads, as stock (with the extra read: 50).
+    # menu open and close makes the camera's own 26 reads, as stock on om-emu 88e6502 (with the extra read: 52).
+    # #167 lv15: with the driver's fixed wait (SETTLE=0): its settle, which decides when the next key goes in, ends the
+    # menu's steps one shooting-screen update later on some builds whose code moved (27 reads; 26 on all of them with
+    # the fixed wait). Crop built-in 7 (main merged into feature/crop-built-in, 2026-12-18): 27 there even with the
+    # fixed wait (both parents 26; idle reads the same, a longer menu window 39 vs 38: one more update in the window),
+    # so 26 or 27 (owner: "allow 26 or 27"). On om-emu 22b0dc9 stock itself makes 27 and this build 28, so 28 is
+    # allowed too. The bug this guards against gives 52
     'border-preview-grid-read-asks-only-what-it-needs': [
-        Boot('s1 wait wait count:{gui_get}:6f menu wait wait menu wait wait expect:count:{gui_get}=25 poweroff'),
+        Boot('s1 wait wait count:{gui_get}:6f menu wait wait menu wait wait expect:count:{gui_get}=26..28 poweroff',
+             env=(('SETTLE', '0'),)),
     ],
     'color-wheel-dial-label-follows-the-page': [
         Boot(WHEEL_PAGE_LABELS),
@@ -1284,11 +3986,145 @@ TESTS = {
     'color-wheel-readout-keeps-the-callers-a2': [
         Boot(WHEEL_READOUT_KEEPS_A2),
     ],
-    'color-wheel-front-dial-skips-all-colors-off-saturation': [
+    'color-wheel-front-dial-skips-all-colors': [
         Boot(WHEEL_DIAL_SKIPS_ALL),
     ],
     'color-wheel-tone-readout-keeps-the-callers-a2': [
         Boot(TONE_READOUT_KEEPS_A2),
+    ],
+    'color-wheel-hsl-bar-shows-the-colour': [
+        Boot(WHEEL_HSL_BAR),
+    ],
+    'color-wheel-hsl-bar-sets-its-own-colours': [
+        Boot(WHEEL_BAR_COLOURS),
+    ],
+    'hsl-bar-true-at-low-saturation-swatch-at-default': [
+        Boot(HSL_LOW_SAT),
+    ],
+    'color-wheel-info-steps-hue-saturation-luminance': [
+        Boot(WHEEL_INFO_STEPS_HSL),
+    ],
+    'color-wheel-opens-on-hue': [
+        Boot(WHEEL_OPENS_ON_HUE),
+    ],
+    'color-wheel-delete-does-nothing': [
+        Boot(WHEEL_DELETE_NOTHING),
+    ],
+    'hsl-and-split-tone-bars-leave-room-for-reset': [
+        Boot(BARS_CLEAR_RESET),
+    ],
+    'reset-hint-over-the-band': [
+        Boot(RESET_OVER_THE_BAND),
+    ],
+    # the viewfinder's hint: x 524..703, y 528..577 of its 800 x 600 GUI, x 1.28 on the shot
+    'reset-hint-over-the-band-in-the-viewfinder': [
+        Boot('s1 ok ok wait down wait down wait expect:noink:669,674,902,741 main+1 wait expect:ink:669,674,902,741 '
+             'down wait expect:noink:669,674,902,741 main+1 wait expect:ink:669,674,902,741 poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    # hsl-swatches: hv_pub notes viewfinder Styles 1 / 2, where hv_view takes the rear screen's rectangles
+    'bar-gradients-note-the-viewfinder-style': [
+        Boot(f's1 wait wait {OPEN_WHEEL} expect:mem:{{hv_style}}=02000000 poweroff', env=(('DEVICE', 'evf'),)),
+        Boot(f's1 wait wait {EVF_STYLE(1)} {OPEN_WHEEL} expect:mem:{{hv_style}}=01000000 poweroff', env=(('DEVICE', 'evf'),)),
+    ],
+    'split-tone-row-opens-the-shadows-wheel': [
+        Boot(SPLIT_ROW_OPENS),
+    ],
+    'split-tone-row-info-steps-shadows-balance-highlights': [
+        Boot(SPLIT_ROW_INFO),
+    ],
+    'split-tone-row-dial-sets-the-tints-only': [
+        Boot(SPLIT_ROW_DIAL),
+    ],
+    'split-tone-row-star-follows-the-tints': [
+        Boot(SPLIT_ROW_STAR),
+    ],
+    'split-tone-bar-shows-and-sets-the-tints-and-balance': [
+        Boot(SPLIT_STRIP),
+    ],
+    'split-tone-row-balance-ignores-the-front-dial': [
+        Boot(SPLIT_BALANCE_NO_DIAL),
+    ],
+    'split-tone-row-cursor-goes-back-to-the-tint': [
+        Boot(SPLIT_CURSOR_BACK),
+    ],
+    'color-swatch-matches-the-bar-swatch': [
+        Boot(SWATCH_MATCHES),
+    ],
+    'bars-centred-in-the-band': [
+        Boot(f'{OPEN_WHEEL} {BAR_CENTRED} down wait {BAR_CENTRED} poweroff'),
+    ],
+    'split-tone-dials-work-on-the-colour-info-went-back-to': [
+        Boot(SPLIT_DIALS_AFTER_INFO),
+    ],
+    'split-tone-row-wheel-except-on-balance': [
+        Boot(SPLIT_KEEPS_WHEEL, watch=('C3D_UPD',), regs=True, hits=split_row_keeps_wheel),
+    ],
+    'row-pages-ask-for-no-camera-wheel': [
+        Boot(ROWS_NO_WHEEL, watch=('C3D_UPD',), regs=True, hits=only_wheel_rows_ask),
+    ],
+    'split-tone-balance-kept-over-a-power-cycle': [
+        Boot(BALANCE_KEPT),
+        Boot(BALANCE_KEPT_AGAIN),
+    ],
+    'split-tone-balance-hides-color-and-tint': [
+        Boot(SPLIT_BALANCE_NO_LABELS),
+    ],
+    'color-wheel-bar-has-an-info-hint': [
+        Boot(WHEEL_INFO_HINT),
+    ],
+    'split-tone-bar-has-an-info-hint': [
+        Boot(SPLIT_INFO_HINT),
+    ],
+    # menu-order: Halation's and Film Grain's rows open their page (no camera wheel, no "Color" / "Tint", no dial
+    # mark): the rear dial steps Strength, the front dial Radius / Size, each on the page at once; INFO changes nothing;
+    # the row's '*' follows the Radius alone too
+    # menu-order (owner: "darken the background ... to match the default firmware's sliders"; "move the title and helper
+    # text outside the box, as is done for contrast"): the two bars on the Contrast bar's ground (palette 62's
+    # 0x99282828, luma 29 over om-emu's black), the title band clear over the live view
+    'halation-and-grain-pages-on-the-camera-slider-ground': [
+        Boot(f's1 wait wait ok wait ok wait {PM_DOWN("Contrast")} {PAGE_GROUND("300,580")} poweroff'),
+        Boot(f's1 wait wait {OPEN_HALATION} {PAGE_GROUND("395,545")} {PAGE_GROUND("290,560")} {PAGE_CLEAR} '
+             f'down wait {PAGE_GROUND("395,545")} {PAGE_CLEAR} poweroff'),
+    ],
+    # hsl-swatches: a row page (its own picture in the bars' buffers) paints no bar colours; the H / S / L bar's come back
+    'colour-bars-not-painted-on-row-pages': [
+        Boot(f'{OPEN_WHEEL} {HV_HSL(0, 0, 0, 0, 0)} {PM_MOVE("Color wheel", "Halation")} {HV_OFF} '
+             f'{PM_MOVE("Halation", "Color wheel")} {HV_HSL(0, 0, 0, 0, 0)} poweroff'),
+    ],
+    # hsl-swatches (owner: the H/S/L and Split Tone hints sat closer to the band than the other pages' titles): the
+    # hints' word and INFO key on the titles' line (docs/DESIGN.md B2), Halation's title rows 460..493: ink there, the
+    # rows under their outline and shadow (to 498: the slash, the key) down to the band (y 510) clear
+    'bar-hints-on-the-titles-line': [
+        Boot(f'{OPEN_WHEEL} expect:ink:140,460,400,493 expect:noink:140,500,400,508 down wait '
+             f'expect:ink:140,460,400,493 expect:noink:140,500,158,508 poweroff'),   # under "S" (the "p" descends)
+    ],
+    'halation-and-grain-page-knobs-lime': [
+        Boot(f's1 wait wait {OPEN_HALATION} {PAGE_COLOURS(0)} down wait {PAGE_COLOURS(1)} up wait {PAGE_COLOURS(0)} poweroff'),
+    ],
+    'halation-and-grain-pages-show-both-values': [
+        Boot(f's1 wait wait {OPEN_HALATION} {AXIS_IS(6)} {PAGE_IS(0, 0, 2)} {LABEL_IS("blank")} {MARK_IS(False)} '
+             f'expect:noink:{COLOR_WORDS} expect:noink:{STAR_BOX("Halation")} sub-1 wait {PAGE_IS(0, 0, 3)} '
+             f'expect:ink:{STAR_BOX("Halation")} main+1 wait expect:p:62=01 {PAGE_IS(0, 1, 3)} info wait {PAGE_IS(0, 1, 3)} '
+             f'down wait {PAGE_IS(1, 0, 2)} sub+1 wait {PAGE_IS(1, 0, 1)} main+1 wait main+1 wait {PAGE_IS(1, 2, 1)} '
+             f'up wait {PAGE_IS(0, 1, 3)} menu wait wait s1 wait wait poweroff',
+             expect=[RADIUS_LINE('Wide'), GRAIN_LINE('2 Fine')]),
+    ],
+    # ... and the rows around them get the camera's own back: Border's slider, the Split toning row's Shadows page and bar
+    'halation-page-leaves-the-other-rows-as-they-were': [
+        Boot(f's1 wait wait {OPEN_HALATION} {PAGE_IS(0, 0, 2)} {PM_MOVE("Halation", "Split toning")} {AXIS_IS(5)} '
+             f'{STRIP_IS(0, 0, 0, 0, 0, 0)} {MARK_IS(True)} {LABEL_IS("Tint")} poweroff'),
+    ],
+    'split-tone-balance-hides-the-dial-mark': [
+        Boot(SPLIT_BALANCE_NO_MARK),
+    ],
+    'picture-mode-rows-in-order': [
+        Boot(PM_ORDER),
+    ],
+    'split-tone-row-shows-a-films-tints': [
+        Boot(SPLIT_ROW_FILM(newest_looks().read_bytes())),
+    ],
+    'color-wheel-delete-on-another-row-does-nothing': [
+        Boot(WHEEL_DELETE_OFF_ROW),
     ],
     'color-wheel-saturation-guide-names-the-page': [
         Boot(WHEEL_SAT_GUIDES),
@@ -1326,6 +4162,9 @@ TESTS = {
     'extras-dial-step-writes-the-cursor-only': [
         Boot(EXTRAS_STEP_WRITES_CURSOR),
     ],
+    'mix-and-rgb-color-guide-as-the-tone-curves': [
+        Boot(COLOR_GUIDE_STYLE),
+    ],
     'mix-and-rgb-dial-step-writes-the-panel-mode-only': [
         Boot(MIX_STEP_WRITES_MODE),
     ],
@@ -1336,6 +4175,11 @@ TESTS = {
         Boot('s1 wait wait poweroff'),
         Boot(FILM_SWITCH_WRITES, expect=[FILM_3_LINE, NO_STAR_LINE]),
     ],
+    'film-mix-touched-back-no-star': [
+        Boot(MIX_BACK_NO_STAR[0], card={'CURVES.BIN': 'CURVES_F1'}),
+        Boot(MIX_BACK_NO_STAR[1]),
+        Boot(MIX_BACK_NO_STAR[2], expect=[r'^picture: name="COLOR 1, FILM 2\b']),
+    ],
     'video-boot-after-photo-boot': [
         Boot('s1 wait wait poweroff'),
         Boot(VIDEO_BOOT, expect=VIDEO_BOOT_LINES, photo_switch=PHOTO_SWITCH_VIDEO),
@@ -1343,9 +4187,9 @@ TESTS = {
     # fwver 1: the page gets our line under the camera's own: 2 lines, line 1 "Caduceus : " + the build's name (drawn:
     # label and value), the Body line as it was (om-emu: "0.0"), and OK goes back to the same menu screen.
     'firmware-version-page-shows-our-line': [
-        Boot(f's1 wait wait {FV_WALK} fhash:menu {FV_AT}=02 {FV_AT}+80=0400 {FV_AT}+84={ST_FWV & 255:02x}{ST_FWV >> 8:02x} '
+        Boot(f's1 wait wait {FV_WALK} fhash:menu:{FV_MENU_ROWS} {FV_AT}=02 {FV_AT}+80=0400 {FV_AT}+84={ST_FWV & 255:02x}{ST_FWV >> 8:02x} '
              f'{FV_AT}+208=30002e0030000000 ok wait wait expect:atmem expect:ink:270,305,420,360 '
-             'expect:ink:480,305,550,360 ok wait wait fhash:back expect:fsame:menu:back poweroff'),
+             f'expect:ink:480,305,550,360 ok wait wait fhash:back:{FV_MENU_ROWS} expect:fsame:menu:back poweroff'),
     ],
     # ... a name of 14 letters (the most with one camera line) shows whole: the value boxes are wider (build.py DATA)
     'firmware-version-long-name-shows-whole': [
@@ -1428,8 +4272,24 @@ def record_pass(build):
         print('No pass recorded for the pull request check: commit your changes, then run the suite again')
 
 
+ARG_MAX_ONE = 131072   # Linux's limit on one command-line argument (MAX_ARG_STRLEN)
+
+
+def tokens_arg(tokens, d):
+    """tokens for DRIVER, or @FILE in d when the list is over ARG_MAX_ONE."""
+    if len(tokens.encode()) < ARG_MAX_ONE:
+        return tokens
+    fd, path = tempfile.mkstemp(dir=d, prefix='tokens-', suffix='.txt')
+    os.close(fd)
+    pathlib.Path(path).write_text(tokens)
+    return '@' + path
+
+
+NODE_HEAP = '--max-old-space-size=800'   # MB: V8 otherwise holds about 1 GB of garbage for each camera
+
+
 def node(*args, env=None, timeout=BOOT_TIMEOUT_S):
-    return subprocess.run(['node', *map(str, args)], env=env, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(['node', NODE_HEAP, *map(str, args)], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def card_tool(emu, *args):
@@ -1446,22 +4306,59 @@ def make_card(emu, build, looks, path):
         card_tool(emu, 'put', path, local, f'OM3MOD/{name}')
 
 
-def read_log(emu, card, dest):
-    """The boot's debug log, then removed from the card so the next boot cannot pass on a stale one."""
+def read_log(emu, card, dest, keep=False):
+    """The boot's debug log, then (unless keep) removed from the card so the next boot cannot pass on a stale one."""
     r = node(f'{emu}/bin/card.mjs', 'get', card, LOG_PATH, dest)
     if r.returncode:
         return None
-    card_tool(emu, 'rm', card, LOG_PATH)
+    if not keep:
+        card_tool(emu, 'rm', card, LOG_PATH)
     return [l.rstrip() for l in dest.read_bytes().decode('latin1').replace('\r', '').split('\n') if l.strip()]
+
+
+def check_photo(emu, d, i, boot, card):
+    """boot i's photo against its first photo on the card -> errors."""
+    from PIL import Image
+    dest = d / f'photo{i}.jpg'
+    dest.unlink(missing_ok=True)
+    if node(f'{emu}/bin/card.mjs', 'get', card, PHOTO_PATH, dest).returncode:
+        return [f'boot {i}: no {PHOTO_PATH} on the card']
+    exif = Image.open(dest).getexif()
+    shot = exif.get_ifd(EXIF_IFD)
+    comment = shot.get(EXIF_USER_COMMENT, b'')[EXIF_CHARSET_BYTES:].decode('latin-1').rstrip()
+    found = boot.photo((shot.get(EXIF_WIDTH), shot.get(EXIF_HEIGHT)), exif.get(EXIF_DESCRIPTION, '').split('\0')[0], comment)
+    return [f'boot {i}: {e} ({dest.name})' for e in found]
+
+
+def check_prev(emu, d, i, boot, card, fixtures):
+    """boot i's prev against the card's CADPREV.TXT -> errors."""
+    dest = d / f'cadprev{i}.txt'
+    dest.unlink(missing_ok=True)
+    found = not node(f'{emu}/bin/card.mjs', 'get', card, PREV_LOG_PATH, dest).returncode
+    if boot.prev is False:
+        return [f'boot {i}: unwanted {PREV_LOG_PATH} on the card'] if found else []
+    if not found:
+        return [f'boot {i}: no {PREV_LOG_PATH} on the card']
+    want = (d / f'cadlog{boot.prev}.txt').read_bytes() if isinstance(boot.prev, int) else fixtures[boot.prev].read_bytes()
+    want = want.ljust(LOG_BYTES)
+    got = dest.read_bytes()
+    if got == want:
+        return []
+    at = next((k for k, (g, w) in enumerate(zip(got, want)) if g != w), min(len(got), len(want)))
+    return [f'boot {i}: {PREV_LOG_PATH} is not {boot.prev}: {len(got)} B, want {len(want)}, first difference at {at}']
 
 
 def put_card_files(emu, card, files, fixtures, dest):
     """A copy of the card with each file put (from fixtures) or removed."""
     shutil.copy(card, dest)
     for fname, key in files.items():
-        node(f'{emu}/bin/card.mjs', 'rm', dest, f'OM3MOD/{fname}')      # absent is fine
+        path = fname[1:] if fname.startswith('/') else f'OM3MOD/{fname}'   # '/...': from the card's root (a photo)
+        node(f'{emu}/bin/card.mjs', 'rm', dest, path)                  # absent is fine
         if key is not None:
-            card_tool(emu, 'put', dest, fixtures[key], f'OM3MOD/{fname}')
+            parts = path.split('/')[:-1]                               # e.g. DCIM/100OLYMP/
+            for k in range(1, len(parts) + 1):
+                node(f'{emu}/bin/card.mjs', 'mkdir', dest, '/'.join(parts[:k]))   # (may exist)
+            card_tool(emu, 'put', dest, fixtures[key], path)
     return dest
 
 
@@ -1475,6 +4372,21 @@ def make_fixtures(out, looks):
         paths[k] = d / f'{k}.BIN'
         paths[k].write_bytes(make(data, names))
     return paths
+
+
+CR_CALLBACKS = (0x60554a65, 0x605522ea)                  # crop.s CR_CB1 / CR_CB2
+CR_CAPA = 37774                                          # the photo's aspect in its capture record
+
+
+def photo_job(sym, aspect):
+    """-> (a1, pokes [address, hex]) that give a photo pass a job whose photo has its own aspect (crop.s cr_asp, #214). 0:
+    an aspect that is not set. The job, its context and the end of its capture record lie in cr_xbuf (80 B, used only while a JPEG's XMP is
+    written)."""
+    if 'cr_asp' not in sym:            # no cr_asp: a build without the fix
+        return 0, []
+    word = lambda v: struct.pack('<I', v & 0xffffffff).hex()
+    job, ctx, byte = sym['cr_xbuf'], sym['cr_xbuf'] + 16, sym['cr_xbuf'] + 60
+    return job, [[job + 4, word(CR_CALLBACKS[0])], [job + 8, word(ctx)], [ctx + 20, word(byte - CR_CAPA)], [byte, f'{aspect:02x}']]
 
 
 def elf_symbols(path):
@@ -1496,7 +4408,7 @@ def elf_symbols(path):
 
 def boot_key(boot):
     return (boot.tokens, boot.mode_dial, boot.photo_switch, tuple(sorted(boot.card.items())), boot.watch, boot.hits,
-            boot.env, boot.tids)
+            boot.env, boot.tids, boot.keep_log, boot.prev, boot.lines, boot.saved, boot.regs)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1507,9 +4419,10 @@ def writer_env(build):
     return {'OM_WORKER_ENTRY': f'{entry:x}'} if entry is not None else {}
 
 
-def run_boot(emu, build, d, i, boot, card, syms, fixtures=None):
+def run_boot(emu, build, d, i, boot, card, syms, fixtures=None, launch=None):
     """Boot i in d, from card, with d/nv.bin as the camera's settings -> (next card, log lines or None, errors, a
-    fatal error or None). syms caches the build's symbols for tokens that name them."""
+    fatal error or None). syms caches the build's symbols for tokens that name them. launch: warm_pool's way to run the
+    driver from a shared start."""
     nxt = d / f'card{i}.omsd'
     if boot.card:
         card = put_card_files(emu, card, boot.card, fixtures, d / f'card{i}-in.omsd')
@@ -1527,7 +4440,9 @@ def run_boot(emu, build, d, i, boot, card, syms, fixtures=None):
         env.update(WTID='1')
     env.update(boot.env)
     try:
-        r = node(DRIVER, emu, build / 'main.bin', card, d / f'boot{i}.json', nxt, tokens, env=env)
+        def own():
+            return node(DRIVER, emu, build / 'main.bin', card, d / f'boot{i}.json', nxt, tokens_arg(tokens, d), env=env)
+        r = launch(card, d / f'boot{i}.json', nxt, d / 'nv.bin', tokens, env, own) if launch else own()
     except subprocess.TimeoutExpired:
         return nxt, None, [], f'boot {i}: no result after {BOOT_TIMEOUT_S} s'
     (d / f'boot{i}.log').write_text(r.stdout + r.stderr)
@@ -1540,10 +4455,25 @@ def run_boot(emu, build, d, i, boot, card, syms, fixtures=None):
         errors.append(f'boot {i}: the firmware did not power off (boot{i}.json)')
     if boot.hits:
         name = {int(syms[n], 16): n for n in boot.watch}
-        hits = [(name[int(h['pc'], 16)], h.get('s'), *((h.get('tid'), h.get('hls')) if boot.tids else ()))
+        hits = [(name[int(h['pc'], 16)], h.get('s'), *((h.get('tid'), h.get('hls')) if boot.tids else ()),
+                 *((h['step'].split('#')[0], h['d0']) if boot.regs else ()))
                 for h in json.loads((d / f'boot{i}.json').read_text())['hits']]
         errors += [f'boot {i}: {e} (boot{i}.json)' for e in boot.hits(hits)]
-    return nxt, read_log(emu, nxt, d / f'cadlog{i}.txt'), errors, None
+    if boot.saved:
+        m = base64.b64decode(json.loads((d / 'nv.bin').read_text())['M'])
+        for off, want in boot.saved:
+            got = m[off:off + len(want) // 2].hex()
+            if got != want:
+                errors.append(f'boot {i}: saved M + {off:#x}: {got}, not {want} (nv.bin)')
+    lines = read_log(emu, nxt, d / f'cadlog{i}.txt', boot.keep_log)
+    if lines is not None:
+        bad = log_format.check(lines)
+        errors += [f'boot {i}: {e} (cadlog{i}.txt)' for e in bad or (boot.lines(lines) if boot.lines else [])]
+    if boot.prev is not None:
+        errors += check_prev(emu, d, i, boot, nxt, fixtures)
+    if boot.photo:
+        errors += check_photo(emu, d, i, boot, nxt)
+    return nxt, lines, errors, None
 
 
 def check_log(i, boot, lines):
@@ -1552,41 +4482,56 @@ def check_log(i, boot, lines):
         return ([f'boot {i}: unwanted {LOG_PATH} on the card'] if lines is not None else []), False
     if lines is None:
         return ([f'boot {i}: no {LOG_PATH} on the card'], True) if boot.expect or boot.reject else ([], False)
-    return ([f'boot {i}: no line matches {p}' for p in boot.expect if not any(re.search(p, l) for l in lines)] +
+    text = '\n'.join(lines)
+    return ([f'boot {i}: no line matches {p}' for p in boot.expect if not re.search(p, text, re.M)] +
             [f'boot {i}: unwanted line {l!r}' for p in boot.reject for l in lines if re.search(p, l)]), False
 
 
-def run_shared(emu, build, d, boot, card0, fixtures=None):
-    """A first boot that several tests share, run once in d -> run_boot's result, its errors naming d."""
+def shared_steps(d, boot, card0):
+    """A first boot that several tests share, run once in d: warm_pool.Unit's steps -> run_boot's result, its errors
+    naming d."""
     d.mkdir(parents=True, exist_ok=True)
     (d / 'nv.bin').unlink(missing_ok=True)
     try:
-        nxt, lines, errors, fatal = run_boot(emu, build, d, 1, boot, card0, {}, fixtures)
+        nxt, lines, errors, fatal = yield 1, boot, card0, d
     except RUNNER_ERRORS as e:
         nxt, lines, errors, fatal = None, None, [], f'boot 1: runner error: {e}'
     return nxt, lines, [f'{e}, shared boot in {d}' for e in errors], fatal and f'{fatal}, shared boot in {d}'
 
 
-def run_test(name, boots, emu, build, card0, out, first=None, fixtures=None):
-    """first: run_shared's result for boots[0], used in its place."""
-    d = out / name
+def test_steps(boots, card0, d, first=None):
+    """A test's boots as warm_pool.Unit's steps -> its errors. first: shared_steps' result for boots[0], used in its
+    place."""
     d.mkdir(parents=True, exist_ok=True)
     (d / 'nv.bin').unlink(missing_ok=True)
-    card, errors, syms = card0, [], {}
+    card, errors = card0, []
     for i, boot in enumerate(boots, 1):
         if i == 1 and first:
             card, lines, errs, fatal = first
             if not fatal and (card.parent / 'nv.bin').exists():
                 shutil.copy(card.parent / 'nv.bin', d / 'nv.bin')
+            if not fatal and (card.parent / 'cadlog1.txt').exists():
+                shutil.copy(card.parent / 'cadlog1.txt', d / 'cadlog1.txt')
         else:
-            card, lines, errs, fatal = run_boot(emu, build, d, i, boot, card, syms, fixtures)
+            card, lines, errs, fatal = yield i, boot, card, d
         if fatal:
-            return name, [fatal]
+            return [fatal]
         found, stop = check_log(i, boot, lines)
         errors += errs + found
         if stop:
-            return name, errors
-    return name, errors
+            return errors
+    return errors
+
+
+def run_test(name, boots, emu, build, card0, out, first=None, fixtures=None):
+    """The test's boots one after another, each with its own start -> (name, errors)."""
+    steps, syms, got = test_steps(boots, card0, out / name, first), {}, None
+    while True:
+        try:
+            i, boot, card, d = steps.send(got)
+        except StopIteration as e:
+            return name, e.value
+        got = run_boot(emu, build, d, i, boot, card, syms, fixtures)
 
 
 def run_audit(emu, build, out):
@@ -1616,17 +4561,74 @@ def run_stacking(emu, build, out, card):
     return STACKING, []
 
 
-def run_halation(emu, build, out, card):
-    """hl_run on HALATION_CASES in om-emu: bit-exact with the model, registers and sp back, nothing past the frame."""
-    d = out / HALATION
-    r = subprocess.run([sys.executable, HALATION_CHECK, build, '--out', d, '--jobs', '1', '--card', card,
-                        '--only', *HALATION_CASES], capture_output=True, text=True, timeout=BOOT_TIMEOUT_S,
-                       env={**os.environ, 'OM3_EMU': emu})
+def run_halationtwo(emu, build, out, card, name=HALATIONTWO):
+    """Two photos' Halation at the same moment (research/halation/emu_two_check.py). HALATIONTWO: a black and white one
+    and a color one each keep their own glow, whichever comes first. HALATIONWAIT: the second waits for the first and
+    gets its own radius."""
+    d = out / name
+    r = subprocess.run([sys.executable, HALATIONTWO_CHECK, build, '--out', d, '--card', card, *(['--radius'] if name == HALATIONWAIT else [])], capture_output=True, text=True,
+                       timeout=BOOT_TIMEOUT_S, env={**os.environ, 'OM3_EMU': emu})
     d.mkdir(parents=True, exist_ok=True)
     (d / 'check.log').write_text(r.stdout + r.stderr)
     if r.returncode == 0:
-        return HALATION, []
-    return HALATION, [l for l in r.stdout.splitlines() if l.startswith('DIFF')] or [f'emu_check.py exit {r.returncode} (check.log)']
+        return name, []
+    return name, [l for l in r.stdout.splitlines() if l.startswith('DIFF')] or [f'emu_two_check.py exit {r.returncode} (check.log)']
+
+
+def run_hr_checks(name, runs, emu, build, out, card):
+    """research/halation/emu_hr_check.py once per run (its arguments), side by side -> the lines that differ"""
+    env = {**os.environ, 'OM3_EMU': str(emu), 'OM3_CARD': str(card)}
+    d = out / name
+    d.mkdir(parents=True, exist_ok=True)
+    procs = []
+    for i, args in enumerate(runs):
+        log = open(d / f'check{i}.log', 'w+')
+        procs.append((log, subprocess.Popen([sys.executable, HALATIONRADIUS_CHECK, build, d / str(i), '--jobs', '1', *args],
+                                            stdout=log, stderr=subprocess.STDOUT, text=True, env=env)))
+    errors = []
+    for i, (log, p) in enumerate(procs):
+        try:
+            code = p.wait(BOOT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = 'timeout'
+        log.seek(0)
+        if code != 0:
+            errors += [l for l in log.read().splitlines() if l.startswith('DIFF')] or [f'emu_hr_check.py exit {code} (check{i}.log)']
+        log.close()
+    return name, errors
+
+
+def run_halationradius(emu, build, out, card):
+    """Tight, Medium and Wide on small frames, one with colors that clamp, one that fades out, and ones with no glow: every
+    byte of research/halation/hr_model.py."""
+    return run_hr_checks(HALATIONRADIUS, [['--arg', '--radii', '1', '2', '3', '--only', 'small5', 'min5', 'w68', 'odd131', 'random3'],
+                                          ['--arg', '--radii', '3', '--only', 'clamp5', 'random5off', 'dark5'],
+                                          ['--arg', '--radii', '2', '--only', 'fade3', 'odd2', 'day5']], emu, build, out, card)
+
+
+def run_halationnoglow(emu, build, out, card):
+    """A work area that is never given back: the photo stops waiting and is saved as it was, without a glow."""
+    return run_hr_checks(HALATIONNOGLOW, [['--arg', '--busy', '--radii', '2', '--only', 'small5']], emu, build, out, card)
+
+
+def run_halationborder(emu, build, out, card):
+    """A photo with a Border: the same picture once the Border is on it, and no glow drawn below it. In a crop, whose
+    Border is elsewhere, the whole glow. The same for a RAW developed to a crop with the camera at 4:3 (#214), and for a
+    photo whose aspect is not found, which gets no Border."""
+    frames = ['--arg', '--radii', '3', '--only', 'small5', 'odd131']
+    return run_hr_checks(HALATIONBORDER, [[*frames, '--border', '5'], [*frames, '--border', '-1'], [*frames, '--border', '5', '--crop', '4'],
+                                          [*frames, '--border', '5', '--crop', '1', '--photo', '9'],
+                                          [*frames, '--border', '5', '--crop', '1', '--photo', '0']],
+                         emu, build, out, card)
+
+
+def run_halationflag(build):
+    """hr_busy, used through the uncached alias, shares no 64-byte line with a cached value: its write-back would clear it."""
+    sym = elf_symbols(build / 'p.elf')
+    line = sym['hr_busy'] // 64
+    return HALATIONFLAG, [f'{n} is in the line of hr_busy' for n, v in sorted(sym.items())
+                          if v // 64 == line and n != 'hr_busy' and not n.startswith('.')]
 
 
 def run_border(emu, build, out, card):
@@ -1640,64 +4642,6 @@ def run_border(emu, build, out, card):
     if r.returncode == 0:
         return BORDER, []
     return BORDER, [l for l in r.stdout.splitlines() if l.startswith('DIFF')] or [f'emu_check.py exit {r.returncode} (check.log)']
-def run_shading(emu, build, out, card):
-    """vg_run on research/shading/emu_check.py's default cases in om-emu: bit-exact with firmware/shading.py, registers
-    and sp back, nothing past the frame, levels 0, 6 and -6 untouched."""
-    d = out / SHADING
-    r = subprocess.run([sys.executable, SHADING_CHECK, build, '--out', d, '--card', card], capture_output=True,
-                       text=True, timeout=BOOT_TIMEOUT_S, env={**os.environ, 'OM3_EMU': emu})
-    d.mkdir(parents=True, exist_ok=True)
-    (d / 'check.log').write_text(r.stdout + r.stderr)
-    if r.returncode == 0:
-        return SHADING, []
-    return SHADING, [l for l in r.stdout.splitlines() if l.startswith('DIFF')] or [f'emu_check.py exit {r.returncode} (check.log)']
-
-
-def run_shtake(emu, build, out, card0):
-    """xb_sh (`call xb_sh,[d2,d3],20`, a3 = the capture, d1 / a1 kept) on a fake capture whose +37722 is in a scratch
-    area: boot 1 sets COLOR 1's Shading to -3 in Picture Mode, then three calls (the capture's byte -3 as the camera
-    copies it, 0 as in a burst's later frame, and 7, not a copy of it: left alone); boot 2 leaves Shading at 0."""
-    sym, xb = elf_symbols(build / 'p.elf'), elf_symbols(build / 'xb10000000.elf')
-    target = f"W(P+{sym['XPTR']})+{xb['xb_sh'] - 0x10000000:#x}"
-    lvl, nt, nd = sym['vg_lvl'], sym['vg_nt'], sym['vg_nd']
-    def case(name, byte):
-        mem = [['B', 'dd'], ['B+1', '=(B+0x10)-B'], ['B+5', 'c014'], ['B+0x10', 'dc'],
-               ['B+0x11', f'=({target})-(B+0x10)'], ['B+0x100', f'{byte & 255:02x}'],
-               [f'{lvl:#x}', '00'], [f'{nt:#x}', '00000000'], [f'{nd:#x}', '00000000']]
-        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 50000, 'mem': mem,
-                'regs': {'a3': f'B+0x100-{37722}', 'd1': '0x12345678', 'a1': '0x2468ace0', 'a2': '0x13579bdf'},
-                'read': [['B+0x100', 1], [f'{lvl:#x}', 1], [f'{nt:#x}', 4], [f'{nd:#x}', 4]],
-                'restore': [[f'{lvl:#x}', '00'], [f'{nt:#x}', '00000000'], [f'{nd:#x}', '00000000']]}
-    errors = []
-    boots = (('shading-3', f's1 wait wait {SHADING_TO_M3} ncall', [case('capture-byte-3', -3), case('capture-byte-0', 0),
-                                                                  case('capture-byte-other', 7)],
-              {'capture-byte-3': (-3, 0, 0xfd, 1, 0), 'capture-byte-0': (-3, 0, 0xfd, 1, 1),
-               'capture-byte-other': (0, 7, 0, 0, 1)}),   # test 4: not -3 or 0 there -> left alone, no vignette
-             ('shading-0', 's1 wait wait ncall', [case('shading-off', 0)], {'shading-off': (0, 0, 0, 0, 0)}))
-    for sub, tokens, spec, want in boots:
-        d = out / SHTAKE / sub
-        d.mkdir(parents=True, exist_ok=True)
-        res = run_ncall(emu, build, d, card0, tokens, spec)
-        if isinstance(res, str):
-            errors.append(f'{sub}: {res}')
-            continue
-        for o in spec:
-            r = res[o['name']]
-            if r['steps'] >= 50000:
-                errors.append(f"{sub} {o['name']}: xb_sh did not return (out.json)")
-                continue
-            d0 = int(r['regs']['d0'], 16)
-            d0 = d0 - (1 << 32) if d0 >= 1 << 31 else d0
-            got = (d0, *(int.from_bytes(bytes.fromhex(m), 'little') for m in r['mem']))
-            if got != want[o['name']]:
-                errors.append(f"{sub} {o['name']}: level, capture byte, VG_LVL, taken over, differed = {got}, "
-                              f"not {want[o['name']]}")
-            for k, v in (('d1', '12345678'), ('a1', '2468ace0'), ('a2', '13579bdf')):
-                if r['regs'][k] != v:
-                    errors.append(f"{sub} {o['name']}: {k} {r['regs'][k]}, not {v}")
-    return SHTAKE, errors
-
-
 def tone_strength(code):
     """a stored strength code -5..5 -> strength 0..10 (st_run; research/splittone/model.py strength)"""
     return 2 * code if code >= 0 else -2 * code - 1
@@ -1724,16 +4668,133 @@ def look_model(table, ks, kh, balance, curves):
     return out
 
 
-def run_ncall(emu, build, d, card0, tokens, spec):
+def run_ncall(emu, build, d, card0, tokens, spec, timeout=BOOT_TIMEOUT_S):
     """One boot of the driver in d: tokens ending in ncall, which runs spec's calls -> {name: result}, or an error."""
     (d / 'spec.json').write_text(json.dumps(spec))
     env = {**os.environ, 'OM_EMU_MODEL': MODEL, 'NCALL': str(d / 'spec.json'), 'NOUT': str(d / 'out.json'),
            **writer_env(build)}
-    r = node(DRIVER, emu, build / 'main.bin', card0, d / 'boot.json', d / 'card.omsd', tokens, env=env)
+    r = node(DRIVER, emu, build / 'main.bin', card0, d / 'boot.json', d / 'card.omsd', tokens_arg(tokens, d), env=env,
+             timeout=timeout)
     (d / 'boot.log').write_text(r.stdout + r.stderr)
     if r.returncode or not (d / 'out.json').exists():
         return f'driver exit {r.returncode}, no ncall result (boot.log)'
     return {o['name']: o for o in json.loads((d / 'out.json').read_text())['out']}
+
+
+def run_photocode(emu, build, out, card0):
+    """ex_fill (the per-photo EXIF fill) on a scratch EXIF block, FILM 2 on COLOR 1: the UserComment's text is the
+    om3.2 code alone, "om3.2.<64>" (60 before Channel Swap, photo-code-4); ImageDescription keeps "FILM 2 Name". As set (the half-press before: ex_rk 0):
+    the code reads back COLOR 1's curves, mix, Film Grain strength and Grain Size (made-up values put into live[0]).
+    As built (ex_rk -1): the film's CURVES.BIN values (put into ck_bi: curves, mix and, card grain, its G byte, 0xa1:
+    strength 1, Fine, Halation Radius Tight, carried as it is), its level's strength, Medium. Taking a photo stays
+    camera-only."""
+    import photocode
+    d = out / PHOTOCODE
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    hx = lambda vals: bytes(v & 255 for v in vals).hex()
+    six = lambda five: [five[0], 0, *five[1:]]               # a slot's curve: 6 values, the second unused
+    set_c = {'r': [1, -2, 3, -4, 5], 'g': [0, 6, 0, -6, 0], 'b': [-7, 0, 2, 0, 7]}
+    set_m = [3, -1, 0, 4, -5, 2]
+    blt_c = {'r': [0, 1, 0, -1, 0], 'g': [2, 0, 0, 0, -2], 'b': [0, 0, -3, 0, 0]}
+    blt_m = [-2, 5, 1, 0, 0, -6]
+    slot = lambda c, m: [*six(c['r']), *six(c['g']), *six(c['b']), *m]
+    live0 = sym['cv_ram'] + 16
+    def case(name, mem):
+        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 400000,
+                'mem': [['B', 'dd'], ['B+1', '=(B+0x10)-B'], ['B+5', 'f014'], ['B+0x10', 'dc'],
+                        ['B+0x11', f"={sym['ex_fill']:#x}-(B+0x10)"], ['B+0x400', '00' * 0x1100], *mem],
+                'regs': {'a0': 'B+0x400'}, 'read': [[f'B+0x400+{3972}', 117], [f'B+0x400+{0x5a8}', 32]]}
+    spec = [case('as-set', [[f"{sym['ex_rk']:#x}", '00000000'], [f'{live0:#x}', hx(slot(set_c, set_m))],
+                            [f'{live0 + 25:#x}', '94'],                      # G: given, Coarse (2 << 3), strength 4
+                            [f"{sym['ex_rec'] + 51:#x}", '03']]),            # value 51, the grain level: High
+            case('as-built', [[f"{sym['ex_rk']:#x}", 'ffffffff'], [f'{live0 + 25:#x}', '94'],
+                              [f"{sym['ck_bi']:#x}", hx(slot(blt_c, blt_m) + [0xa1, 0]) * 20]])]   # G: 0x80 | Tight << 5 | Fine | 1; Channel Swap: swap 0
+    res = run_ncall(emu, build, d, card0, f's1 wait wait {PICK_FILM_2} s1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return PHOTOCODE, [res]
+    errors = []
+    for o in spec:
+        r = res[o['name']]
+        if r['steps'] >= 400000:
+            errors.append(f"{o['name']}: ex_fill did not return (out.json)")
+            continue
+        text = bytes.fromhex(r['mem'][0]).decode('latin-1')
+        if not re.fullmatch(r'om3\.2\.[A-Za-z0-9_-]{64} {47}', text):
+            errors.append(f"{o['name']}: the UserComment is {text!r}")
+            continue
+        code = text.strip()
+        rec, got = photocode.decode(code), photocode.extras(code)
+        if o['name'] == 'as-set':
+            want = {'curves': set_c, 'mix': set_m, 'grain': 4, 'size': 'Coarse', 'swap': 0}
+        else:
+            want = {'curves': blt_c, 'mix': blt_m, 'grain': photocode.LEVEL_STRENGTH[min(rec[51], 3)], 'size': 'Medium', 'swap': 0}
+            g = photocode._body2(code)[44]       # card grain: the film's G (its level here is Off, so readers skip it)
+            if g != 0xa1 or (rec[63] >> 2) & 3 != 1:
+                errors.append(f'as-built: G {g:#x}, radius {(rec[63] >> 2) & 3}: not the film\'s 0xa1, Tight ({code})')
+        if got != want:
+            errors.append(f"{o['name']}: the code reads {got}, not {want} ({code})")
+        if o['name'] == 'as-set' and rec[51] != 3:
+            errors.append(f'as-set: value 51 (the level) is {rec[51]}, not 3 ({code})')
+        if photocode.encode(rec)[6:] != code[6:49]:
+            errors.append(f"{o['name']}: the first 43 characters are not the 64 values as om3.1 codes them ({code})")
+        if not bytes.fromhex(r['mem'][1]).startswith(b'FILM 2'):
+            errors.append(f"{o['name']}: ImageDescription is {bytes.fromhex(r['mem'][1])!r}")
+    return PHOTOCODE, errors
+
+
+def run_photoswap(emu, build, out, card0):
+    """ex_fill on a scratch EXIF block, FILM 2 on COLOR 1 (as run_photocode): byte 45 of the om3.2 code is the
+    Channel Swap row's value. As set (ex_rk 0): COLOR 1's flags byte (live[0] +24: bit 7, the swap in bits 3..5) and,
+    for black and white (6), the filter byte in the slot's +1 (the filter, | (level XOR 2) << 4). As built (ex_rk -1): the film's built-in (ck_bi +25 the swap
+    or 6, +1 the filter). Bytes 46 / 47 are 0, and the rest of the code is the same as without a swap."""
+    import photocode
+    d = out / PHOTOSWAP
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    live0 = sym['cv_ram'] + 16
+    def case(name, mem):
+        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 400000,
+                'mem': [['B', 'dd'], ['B+1', '=(B+0x10)-B'], ['B+5', 'f014'], ['B+0x10', 'dc'],
+                        ['B+0x11', f"={sym['ex_fill']:#x}-(B+0x10)"], ['B+0x400', '00' * 0x1100], *mem],
+                'regs': {'a0': 'B+0x400'}, 'read': [[f'B+0x400+{3972}', 117]]}
+    def as_set(name, flags, filt):
+        return case(name, [[f"{sym['ex_rk']:#x}", '00000000'], [f'{live0:#x}', '00' * 26],
+                           [f'{live0 + 1:#x}', f'{filt:02x}'], [f'{live0 + 24:#x}', f'{flags:02x}']])
+    def as_built(name, swap, filt):
+        entry = [0] * 26
+        entry[1], entry[25] = filt, swap
+        return case(name, [[f"{sym['ex_rk']:#x}", 'ffffffff'], [f"{sym['ck_bi']:#x}", bytes(entry).hex() * 20]])
+    want = {'set-off': 0, 'set-flags-not-set': 0, 'set-r-b': 3, 'set-brg': 5, 'set-bw': 6, 'set-bw-red': 9,
+            'set-bw-green': 10, 'set-bw-cyan-1': 14 | 3 << 4, 'built-off': 0, 'built-g-b': 2, 'built-bw-yellow': 7}
+    spec = [as_set('set-off', 0x80, 0), as_set('set-flags-not-set', 3 << 3, 0), as_set('set-r-b', 0x80 | 3 << 3, 0),
+            as_set('set-brg', 0x80 | 5 << 3, 0), as_set('set-bw', 0x80 | 6 << 3, 0),
+            as_set('set-bw-red', 0x80 | 6 << 3, 3), as_set('set-bw-green', 0x80 | 6 << 3, 4),
+            as_set('set-bw-cyan-1', 0x80 | 6 << 3, 8 | 3 << 4),
+            as_built('built-off', 0, 0), as_built('built-g-b', 2, 0), as_built('built-bw-yellow', 6, 1)]
+    res = run_ncall(emu, build, d, card0, f's1 wait wait {PICK_FILM_2} s1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return PHOTOSWAP, [res]
+    errors, first = [], {}
+    for o in spec:
+        r = res[o['name']]
+        if r['steps'] >= 400000:
+            errors.append(f"{o['name']}: ex_fill did not return (out.json)")
+            continue
+        text = bytes.fromhex(r['mem'][0]).decode('latin-1')
+        if not re.fullmatch(r'om3\.2\.[A-Za-z0-9_-]{64} {47}', text):
+            errors.append(f"{o['name']}: the UserComment is {text!r}")
+            continue
+        code = text.strip()
+        b = photocode._body2(code)
+        if b[45] != want[o['name']] or photocode.extras(code)['swap'] != want[o['name']]:
+            errors.append(f"{o['name']}: byte 45 is {b[45]}, not {want[o['name']]} ({code})")
+        if b[46] or b[47]:
+            errors.append(f"{o['name']}: the spare bytes 46 / 47 are {b[46]}, {b[47]}, not 0 ({code})")
+        kind = o['name'].split('-')[0]                    # the 64 values do not move with the swap
+        if first.setdefault(kind, b[:32]) != b[:32]:
+            errors.append(f"{o['name']}: the first 64 values differ from {kind}-off's ({code})")
+    return PHOTOSWAP, errors
 
 
 def run_grainmix(emu, build, out, card0):
@@ -1776,6 +4837,88 @@ def run_grainmix(emu, build, out, card0):
     return GRAINMIX, errors
 
 
+def run_mixwheel(emu, build, out, card0):
+    """mw_gen's picture of the Color Mix wheel against the same wheel from its geometry (rgbpics.py's numbers)."""
+    import numpy as np
+    import rgbpics as rp
+    d = out / MIXWHEEL
+    d.mkdir(parents=True, exist_ok=True)
+    n, dest, block = rp.MX_SIZE, 0x70000000, 0x10000
+    size = 4 * n * n
+    spec = [{'name': 'wheel', 'pc': 'B', 'stop': ['B+7'], 'max': 60000000, 'fast': 1, 'regs': {'a0': dest},
+             'mem': [['B', 'dd'], ['B+1', f"={elf_symbols(build / 'p.elf')['mw_gen']:#x}-B"], ['B+5', 'f034']],
+             'read': [[dest + a, min(block, size - a)] for a in range(0, size, block)]}]
+    # mw_img with stand-ins for the painting and the graphics engine: one that refuses the picture is asked once
+    sym, slots = elf_symbols(build / 'p.elf'), ['0x62f490d4', '0x62f49110']
+    create = lambda v: ['0x617b552c', 'fccc' + v.to_bytes(4, 'little').hex() + 'dff024']        # mov v,d0; ret [d2,d3,a2,a3],36
+    stubs = [[f"{sym['mw_gen']:#x}", 'dff034'], ['0x6104e12a', 'fcdc' + dest.to_bytes(4, 'little').hex() + 'df8008']]
+    clear = [[a, '00000000'] for a in slots]
+    no_memory = ['0x6104e12a', 'fcdc00000000df8008']                        # mov 0,a0; ret [d2],8
+    def ask(name, *mem):
+        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 1000, 'count': [f"{sym['mw_gen']:#x}"], 'read': [[a, 4] for a in slots],
+                'mem': [['B', 'dd'], ['B+1', f"={sym['mw_img']:#x}-B"], ['B+5', 'f024'], *mem]}
+    handle, refused, invalid = 0x5000, 0x1004, 0x1001
+    # result, handle, paintings, memory
+    asked = {'no memory': (0, 0, 0, 0), 'refused': (0, 0, 1, dest), 'refused, again': (0, 0, 0, dest), 'invalid': (0, 0, 1, dest),
+             'made': (handle, handle, 1, dest), 'made, again': (handle, handle, 0, dest)}
+    spec += [ask('no memory', stubs[0], no_memory, *clear), ask('refused', *stubs, *clear, create(refused)), ask('refused, again'),
+             ask('invalid', *clear, create(invalid)),
+             ask('made', *clear, create(handle)), ask('made, again')]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return MIXWHEEL, [res]
+    errors = []
+    for name, want in asked.items():
+        o = res[name]
+        image, memory = (int.from_bytes(bytes.fromhex(m), 'little') for m in o['mem'])
+        seen = (int(o['regs']['d0'], 16), image, o['count'][0], memory)
+        if seen != want:
+            errors.append(f'picture {name}: result, handle, paintings, memory {seen}, not {want}')
+    got = np.frombuffer(bytes.fromhex(''.join(res['wheel']['mem'])), np.uint8).reshape(n, n, 4)[..., ::-1].astype(float)
+    y, x = np.mgrid[0:n, 0:n] - (n - 1) / 2
+    r, deg = np.hypot(x, y), np.degrees(np.arctan2(y, x))
+    cover = lambda v: np.clip(v + 0.5, 0, 1)
+    inner, outer, full = rp.MX_ALPHA
+    t = np.minimum(r / full, 1)
+    color, alpha = np.zeros((n, n, 3)), (inner + (outer - inner) * t * t * (3 - 2 * t)) / 255
+    steps = np.linspace(-60, 60, 241)
+    for j, middle in enumerate(rp.MX_ANG):
+        off = (deg - middle + 180) % 360 - 180
+        hues = np.array([rp.mix_hue(j, max(-7, min(7, v / rp.MX_DEG))) for v in steps])
+        for c in range(3):
+            color[..., c] = np.where(abs(off) <= 60, np.interp(off, steps, hues[:, c]), color[..., c])
+    reach, (sat0, sat1) = 7 * rp.MX_RS64 / 64, rp.MX_SAT
+    rim = color * sat1 + rp.MX_GREY * (1 - sat1)
+    sat = np.maximum(sat0, sat0 + (sat1 - sat0) * (r - rp.MX_R + reach) / (2 * reach))[..., None]
+    color = color * sat + rp.MX_GREY * (1 - sat)
+    ray, marks = np.full((n, n), 99.0), np.zeros((n, n))
+    for a in rp.MX_ANG:
+        ux, uy = math.cos(math.radians(a)), math.sin(math.radians(a))
+        ray = np.where(x * -ux + y * -uy > 0, np.minimum(ray, abs(x * uy - y * ux)), ray)
+        marks += cover(rp.MX_MARK[1] - abs(np.hypot(x - rp.MX_R * ux, y - rp.MX_R * uy) - rp.MX_MARK[0]))
+    side = rp.MX_RIM[0] * math.cos(math.radians(15))        # out toward the nearest of the 12 sides
+    toward = r * np.cos(np.radians(deg % 30 - 15))
+    div, gray, opaque = rp.MX_DIV
+    for part, value in ((opaque * marks, gray), (cover(toward - side + rp.MX_RIM[1]), rim), (opaque * cover(div - ray), gray)):
+        new = alpha + (1 - alpha) * part
+        color = (color * (alpha * (1 - part))[..., None] + value * part[..., None]) / new[..., None]
+        alpha = new
+    inside, (dark, reach, power) = cover(side - toward), rp.MX_SHADOW
+    new = alpha * inside + (1 - inside) * dark * np.clip(1 - (toward - side) / reach, 0, 1) ** power
+    color = color * (alpha * inside / np.maximum(new, 1e-6))[..., None]
+    alpha = new
+    off = abs(got[..., :3] - color).max(-1)[(alpha > 0.02) & (r > 6)]     # the middle: under the dots' lines
+    if off.mean() > 1.5 or np.percentile(off, 99) > 20:
+        errors.append(f'colors: {off.mean():.2f} off on average, {np.percentile(off, 99):.0f} at the 99th percentile')
+    ring = marks > 0.5                      # too few pixels to show in the averages
+    ring_off = max(abs(got[..., :3] - color).max(-1)[ring].mean(), abs(got[..., 3] - 255 * alpha)[ring].mean())
+    if ring_off > 25:
+        errors.append(f'the start rings: {ring_off:.1f} off on average')
+    if abs(got[..., 3] - 255 * alpha).mean() > 0.5:
+        errors.append(f'alpha: {abs(got[..., 3] - 255 * alpha).mean():.2f} off on average')
+    return MIXWHEEL, errors
+
+
 def run_crophist(emu, build, out, card0):
     """cr_trim for each CROPHIST_CASES entry: `call cr_trim,[],0` with a1 -> the area."""
     d = out / CROPHIST
@@ -1784,9 +4927,9 @@ def run_crophist(emu, build, out, card0):
     hw = lambda v: b''.join(x.to_bytes(2, 'little') for x in v).hex()
     def case(name, aspect, area):
         mem = [['B', 'dd'], ['B+1', f"={sym['cr_trim']:#x}-B"], ['B+5', '0000'], ['B+0x400', hw(area)],
-               ['0x629209c2', f'{aspect:02x}'], [f"{sym['cr_on']:#x}", '01']]
+               ['0x629209c2', f'{aspect:02x}']]
         return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 20000, 'mem': mem, 'regs': {'a1': 'B+0x400'},
-                'read': [['B+0x400', 8]], 'restore': [[f"{sym['cr_on']:#x}", '00']]}
+                'read': [['B+0x400', 8]], 'restore': [['0x629209c2', '01']]}
     spec = [case(n, a, area) for n, (a, area, _) in CROPHIST_CASES.items()]
     res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
     if isinstance(res, str):
@@ -1930,6 +5073,35 @@ def run_cropq(emu, build, out, card0):
         if got != want:
             errors.append(f'0x6110130d file type {ft}, record mode {mode}: {got}, not {want}')
     return CROPQ, errors
+SETTLE = 'settle-ends-where-the-fixed-wait-ends'
+# Keys with no wait between them, so the driver's settle decides when each next key goes in.
+SETTLE_TOKENS = 's1 wait wait ok ok down down down info info info info main+1 sub+1 fhash:end s1 poweroff'
+
+
+def run_settle(emu, build, out, card0):
+    """The same keys from a blank camera, once with the driver's settle and once with its fixed wait (SETTLE=0):
+    every step's state, the last screen and the debug log are the same."""
+    d = out / SETTLE
+    runs = {}
+    for name, env in (('settle', ()), ('fixed', (('SETTLE', '0'),))):
+        (d / name).mkdir(parents=True, exist_ok=True)
+        (d / name / 'nv.bin').unlink(missing_ok=True)
+        _, lines, errs, fatal = run_boot(emu, build, d / name, 1, Boot(SETTLE_TOKENS, env=env), card0, {})
+        if fatal or errs:
+            return SETTLE, [f'{name}: {e}' for e in [fatal, *errs] if e]
+        steps = json.loads((d / name / 'boot1.json').read_text())['log']
+        screen = [l for l in (d / name / 'boot1.log').read_text().splitlines() if l.startswith('FHASH ')]
+        # #167: the level lines count the shooting screen's updates, which follow how long each wait runs: left out here,
+        # as are the times
+        runs[name] = steps, screen, [re.sub(r'uptime_s=\S+|(?<=\d )\s+\d+\.\d{3}\b', '', l) for l in lines
+                                     if not l.startswith(('level', 'log-build:'))]
+    errors = []
+    for what, a, b in zip(('step states', 'last screen', 'debug log'), runs['settle'], runs['fixed']):
+        if a != b:
+            errors.append(f'{what} differ between settle and fixed wait ({SETTLE}/settle, {SETTLE}/fixed)')
+    return SETTLE, errors
+
+
 def run_graintile(emu, build, out, card0):
     """tg_fill on GRAINTILE_CASES (size, the tile's bus address), FLUSH stubbed: the tile equals the model's byte for
     byte, the fast way (band + strips) taken only when the tile is in one window segment, and no failure."""
@@ -1944,14 +5116,14 @@ def run_graintile(emu, build, out, card0):
     spec = [{'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 100000000,
              'mem': [['B', 'dd'], ['B+1', f"={sym['tg_fill']:#x}-B"], ['B+5', 'f028'],    # call tg_fill,[..],40
                      [f"{sym['FLUSH']:#x}", 'dfc010'], [f"{sym['tg_own']:#x}", f'{w:02x}'],
-                     [f"{sym['tg_bad']:#x}", '00']],
+                     [f"{sym['tg_bad']:#x}", '00'], [hex(ENGINE_COPY), engine]],
              'regs': {'d0': hex(bus)}, 'read': [[hex(bus), 1536 * 3072], [tg, 23]]}
-            for name, w, bus in GRAINTILE_CASES]
-    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+            for name, w, bus, engine in GRAINTILE_CASES]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec, timeout=GRAINTILE_TIMEOUT_S)
     if isinstance(res, str):
         return GRAINTILE, [res]
     errors, nf0 = [], 0
-    for (name, w, bus), o in zip(GRAINTILE_CASES, spec):
+    for (name, w, bus, _), o in zip(GRAINTILE_CASES, spec):
         r = res[name]
         if r['steps'] >= o['max']:
             errors.append(f'{name}: tg_fill did not return (out.json)')
@@ -1971,6 +5143,47 @@ def run_graintile(emu, build, out, card0):
             rows = sorted(set(np.nonzero(tile != want)[0].tolist()))
             errors.append(f'{name}: {int((tile != want).sum())} bytes differ from the model, rows {rows[:12]}')
     return GRAINTILE, errors
+
+
+# Black and white: tg_fill with tg_own = Medium + 8 (xb_tex's size for a black and white COLOR) makes the grey tile:
+# every Cb / Cr byte 128, the Y bytes those of the model's colour tile (the random rings are drawn the same).
+GRAINBW = 'grain-tile-bw-has-no-colour'
+
+
+def run_grainbw(emu, build, out, card0):
+    import numpy as np
+    spec_ = importlib.util.spec_from_file_location('tile_model', REPO / 'research/grain/tile_model.py')
+    tm = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(tm)
+    d = out / GRAINBW
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    bus = 0xb0100000
+    spec = [{'name': 'medium-bw', 'pc': 'B', 'stop': ['B+7'], 'max': 100000000,
+             'mem': [['B', 'dd'], ['B+1', f"={sym['tg_fill']:#x}-B"], ['B+5', 'f028'],    # call tg_fill,[..],40
+                     [f"{sym['FLUSH']:#x}", 'dfc010'], [f"{sym['tg_own']:#x}", f'{2 | 8:02x}'],
+                     [f"{sym['tg_bad']:#x}", '00'], [hex(ENGINE_COPY), ENGINE_COPIES]],
+             'regs': {'d0': hex(bus)}, 'read': [[hex(bus), 1536 * 3072], [f"{sym['tg_sb']:#x}", 23]]}]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec, timeout=GRAINTILE_TIMEOUT_S)
+    if isinstance(res, str):
+        return GRAINBW, [res]
+    r = res['medium-bw']
+    if r['steps'] >= spec[0]['max']:
+        return GRAINBW, ['tg_fill did not return (out.json)']
+    tile = np.frombuffer(bytes.fromhex(r['mem'][0]), np.uint8).reshape(1536, 3072)
+    meta = bytes.fromhex(r['mem'][1])
+    sb, bad, w = struct.unpack_from('<I', meta)[0], meta[21], meta[22]
+    errors = []
+    if bad:
+        errors.append(f'the tile failed (tg_bad {bad})')
+    if w != 2:
+        errors.append(f'tg_w {w}, not 2 (Medium)')
+    if not (tile[:, 1::2] == 128).all():
+        errors.append(f'{int((tile[:, 1::2] != 128).sum())} Cb / Cr bytes are not 128')
+    want = tm.g6_tile(2, sb)
+    if not np.array_equal(tile[:, 0::2], want[:, 0::2]):
+        errors.append(f'{int((tile[:, 0::2] != want[:, 0::2]).sum())} Y bytes differ from the colour tile\'s')
+    return GRAINBW, errors
 
 
 def run_dial(emu, build, out, card0):
@@ -2001,10 +5214,11 @@ def run_dial(emu, build, out, card0):
 
 def engine_job(sym):
     """-> (the fake COLOR job's memory, its tables' read, cv_ram's live[0] address, a look's calls(name, look, mem))"""
-    # The fake COLOR still of research/splittone/probe_test.py: at B the calls (stage, then tone), context C at B+0x200
+    # The fake COLOR still of research/splittone/probe_test.py: at B the development function's call (whole: the stage
+    # leaves gs_c's mark in that function's frame for st_run), stopped after the RGB stage, then at the tone hook's end;
+    # context C at B+0x200
     # (C+4 request R at B+0x400, C+12 output O at B+0x1000, C+48 11), R+8 its id with key 11 (COLOR), R+14 0x1000.
-    job = [['B', 'dd'], ['B+1', f'={RGB_STAGE:#x}-B'], ['B+5', 'f010'],
-           ['B+7', 'dd'], ['B+8', f'={sym["tone"]:#x}-(B+7)'], ['B+12', 'f038'],
+    job = [['B', 'dd'], ['B+1', f'={DEV_FN:#x}-B'], ['B+5', 'f030'],
            ['B+0x200', '00' * 0x100], ['B+0x400', '00' * 0x800], ['B+0x1000', '00' * 0x1000],
            ['B+0x204', '=B+0x400'], ['B+0x20c', '=B+0x1000'], ['B+0x230', '=11'],
            ['B+0x408', '00000b00'], ['B+0x40e', '0010'], ['B+0x400+1660', '40143018' * 2]]
@@ -2014,8 +5228,8 @@ def engine_job(sym):
         slot, balance, curves = look
         cv = bytes(v & 255 for ch in curves for v in ch) + bytes(CV_SLOTS - 18)
         mem = job + [['P+87', slot.hex()], ['P+65', f'{balance & 255:02x}'], [live0, cv.hex()], *extra]
-        base = {'pc': 'B', 'regs': {'a0': 'B+0x200', 'd3': 'B+0x200'}, 'max': 5000000, 'mem': mem, 'read': [tables]}
-        return [{**base, 'name': name + ':stage', 'stop': ['B+7']},
+        base = {'pc': 'B', 'regs': {'a0': 'B+0x200'}, 'max': 5000000, 'mem': mem, 'read': [tables]}
+        return [{**base, 'name': name + ':stage', 'stop': [hex(RGB_STAGE_RET)]},
                 {**base, 'name': name, 'stop': [hex(TONE_NEXT)], 'read': [tables, [f'{sym["st_k"]:#x}', 36]]}]
     return job, tables, live0, calls
 
@@ -2083,8 +5297,8 @@ def run_video(emu, build, out, card0):
 
 
 def run_gates(emu, build, out, card0):
-    """The three live-view gates, called at their hook sites: before section 6 is ready the stock path (and d0 = 11 at
-    lv_skip, as the stock arrives there), once it is ready our code (mx_go, tone, s_lv6)."""
+    """The live-view gates, called at their hook sites: before section 6 is ready the stock path (and d0 = 11 at
+    lv_skip, as the stock arrives there), once it is ready our code (mx_go, tone, s_lv6, gs_c)."""
     d = out / GATES
     d.mkdir(parents=True, exist_ok=True)
     sym = elf_symbols(build / 'p.elf')
@@ -2094,6 +5308,7 @@ def run_gates(emu, build, out, card0):
         'tone': (TONE_SITE, {'d3': 'B'}, [], TONE_NEXT, sym['tone']),
         'lv': (LV_SITE, {'d2': '0', 'a3': 'B', 'a0': 'B+0x200'}, [['B', '00' * 0x200], ['B+0x200', '0b']], LV_SKIP,
                sym['s_lv6']),
+        'gs': (GS_SITE, {}, [], GS_COPY, sym['gs_c']),
     }
     spec = []
     for name, (pc, regs, mem, stock, ours) in sites.items():
@@ -2114,6 +5329,128 @@ def run_gates(emu, build, out, card0):
             elif name == 'lv' and case == 'not-ready' and int(o['regs']['d0'], 16) != 11:
                 errors.append(f'lv, section 6 not ready: d0 {o["regs"]["d0"]} at lv_skip, the stock path has 11')
     return GATES, errors
+
+
+COMBINERS = {'stills': (0x60504ecd, 96, 148), 'live': (0x60504f15, 148, 96)}   # set-up, sharp gain's +, blurred gain's +
+COMBINER_END = 0x60504f6a                        # both set-ups' ret
+COLOR_KEY = 11                                   # context +48: the job key of a COLOR development
+SOFT_FOCUS_FLAG = 0x80                           # request +12: the Soft Focus pass
+# slot +49 -> the sharp input's gain (1024 = 1.0); the blurred input's is 1024 - it
+BLEND_GAINS = {0: 1024, 1: 1100, 2: 1180, 3: 1260, 4: 1340, 5: 1420, -1: 942, -2: 881, -3: 819, -4: 748, -5: 666}
+
+
+def run_clarity(emu, build, out, card0):
+    """Clarity (slot +49 1..5) and Glow (-1..-5) of COLOR 1: live view's request gets the stock Soft Focus flag for
+    both, not for 0 and not in video, and the camera's live view combiner is set up with the same gains as the stills
+    one, on the same inputs. What the image processor makes of them is camera-only."""
+    d = out / CLARITY
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    image = 7988                                                 # (context +8) + this: the combiner's register image
+    slot = lambda v: ['P+81', f'{v & 255:02x}']
+    spec = []
+    for v in BLEND_GAINS:
+        for name, (pc, _, _) in COMBINERS.items():
+            spec.append({'name': f'{name}:{v}', 'pc': hex(pc), 'regs': {'a2': 'B+0x200'}, 'stop': [hex(COMBINER_END)],
+                         'max': 20000, 'read': [['B+0x600+96', 8], ['B+0x600+148', 8]],
+                         'mem': [['B', '00' * 0x800], ['B+0x204', '=B+0x400'], ['B+0x208', f'=B+0x600-{image}'],
+                                 ['B+0x230', f'={COLOR_KEY}'], ['B+0x400+10', '0b'], slot(v)]})
+        for name, mode in (('photo', PHOTO_MODE), ('video', VIDEO_MODE)):
+            spec.append({'name': f'{name}:{v}', 'pc': hex(LV_SITE), 'stop': [hex(LV_SKIP), hex(LV_X)], 'max': 20000,
+                         'regs': {'d2': '0', 'a3': 'B', 'a0': 'B+0x200', 'a2': 'B+0x300'}, 'read': [['B+0x300+12', 4]],
+                         'mem': [['B', '00' * 0x800], ['B+0x200', '0b'], [f'{sym["rc_in"]:#x}', '=B+0x400'],
+                                 ['B+0x400+24', f'{mode:02x}'], slot(v)]})
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return CLARITY, [res]
+    pair = lambda g: struct.pack('<HHi', g & 0xffff, g & 0xffff, g).hex()
+    errors = []
+    for v, w in BLEND_GAINS.items():
+        for name, (_, sharp, blurred) in COMBINERS.items():
+            got = dict(zip((96, 148), res[f'{name}:{v}']['mem']))
+            for what, at, gain in (('sharp', sharp, w), ('blurred', blurred, 1024 - w)):
+                if got[at] != pair(gain):
+                    errors.append(f'{name}, value {v}: the {what} gain is {got[at]}, want {gain} (out.json)')
+        for name, want in (('photo', SOFT_FOCUS_FLAG if v else 0), ('video', 0)):
+            got = int.from_bytes(bytes.fromhex(res[f'{name}:{v}']['mem'][0]), 'little')
+            if got != want:
+                errors.append(f'{name} live view, value {v}: request flags {got:#x}, want {want:#x} (out.json)')
+    return CLARITY, errors
+
+
+# (setting or None for each, pass) -> most instructions, uncached loads, uncached stores of one development pass: about
+# 3 % over the counts of 2026-12-19 (research/perf/emu_perf.py). A higher cost needs a reason, not just a new number.
+COST_BUDGET = {('none', 'same'): (3120, 186, 113), ('none', 'rebuild'): (14180, 228, 1174),
+               (None, 'same'): (3860, 186, 137), (None, 'same2'): (3860, 186, 137),
+               (None, 'rebuild'): (16240, 244, 1332), (None, 'first'): (87900, 1094, 2324)}
+COST_STACK = 364                                 # bytes, the stock's own deepest
+
+
+def run_cost(emu, build, out, card0):
+    """One live view development pass per setting (research/perf/emu_perf.py): instructions, uncached loads and stores
+    within COST_BUDGET, no FLUSH or LOCK, the stack no deeper than the stock's, and the tone tables kept by the passes
+    where nothing changed. Instructions, not time."""
+    sys.path.insert(0, str(REPO / 'research/perf'))
+    import emu_perf
+    d = out / COST
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 ncall', emu_perf.spec(build, elf_symbols(build / 'p.elf')))
+    if isinstance(res, str):
+        return COST, [res]
+    errors, last = [], None
+    for name, r in res.items():
+        if name == 'reset':
+            continue
+        setting, pas = name.split('/')
+        if r['steps'] >= emu_perf.MAX_STEPS:
+            errors.append(f'{name}: the development function did not return (out.json)')
+            continue
+        c, tables = r['cost'], r['mem'][0]
+        got = (r['steps'], c['read'], c['write'])
+        for key in ((setting, pas), (None, pas)):
+            for what, n, most in zip(('instructions', 'uncached loads', 'uncached stores'), got, COST_BUDGET.get(key, ())):
+                if n > most:
+                    errors.append(f'{name}: {n} {what}, the budget is {most} (out.json)')
+        if c['flush'] or c['lock']:
+            errors.append(f'{name}: {c["flush"]} FLUSH, {c["lock"]} LOCK calls, want none (out.json)')
+        if c['stack'] > COST_STACK:
+            errors.append(f'{name}: {c["stack"]} bytes of stack, the stock takes {COST_STACK} (out.json)')
+        if pas != 'first' and tables != last:
+            errors.append(f'{name}: the tone tables changed (out.json)')
+        last = tables
+    return COST, errors
+
+
+# research/perf/photo_perf.py's case -> most instructions, bytes read from and written to the picture (or the tile),
+# stack accesses, FLUSH calls, instructions under one lock: about 3 % over the counts of 2026-12-22 (halation's stack:
+# 2026-12-24, om-emu 22b0dc9, whose stock LOCK call makes 68 more stack accesses, as many for every caller). A higher cost needs a reason, not
+# just a new number. Halation's whole segments read and write words where the code before used bytes: more bytes, fewer
+# accesses. clamp5's colors clamp on many pairs, which takes the longest way: its lock is the longest.
+PHOTOCOST_FIELDS = ('steps', 'picRead', 'picWrite', 'stack', 'flushes', 'maxLock')
+PHOTOCOST_BUDGET = {
+    'halation/small5/tight': (327000, 25120, 14570, 14390, 3, 65400),
+    'halation/small5/medium': (491200, 43320, 32760, 16490, 3, 65400),
+    'halation/small5/wide': (925400, 92140, 81590, 21590, 3, 70800),
+    'halation/clamp5/medium': (4365300, 314310, 260000, 58900, 3, 114100),
+    'halation/day5/medium': (1186400, 173790, 0, 24730, 3, 105000),
+    'border/small/+5': (101400, 0, 88830, 6240, 0, 100000),
+    'border/small/-5': (101400, 0, 88830, 6240, 0, 100000),
+    'grain/fine': (8029300, 2025070, 2430080, 534020, 217, 30100),
+}
+
+
+def run_photocost(emu, build, out, card):
+    """Halation, the Border and the grain tile called directly on small frames (research/perf/photo_perf.py): the counts
+    within PHOTOCOST_BUDGET. Counts, not time."""
+    sys.path.insert(0, str(REPO / 'research/perf'))
+    os.environ['OM3_EMU'] = str(emu)
+    import photo_perf
+    try:
+        res = photo_perf.measure(build, card, out / PHOTOCOST, only=PHOTOCOST_BUDGET, jobs=2)
+    except RuntimeError as e:
+        return PHOTOCOST, [str(e)]
+    return PHOTOCOST, [f'{name}: {res[name][f]} {f}, the budget is {most}' for name, budget in PHOTOCOST_BUDGET.items()
+                       for f, most in zip(PHOTOCOST_FIELDS, budget) if res[name][f] > most]
 
 
 WB_KEYS = {'A-B': 34041, 'G-M': 38521}           # the capture's WB fine-tune reads (wb_get)
@@ -2165,9 +5502,22 @@ def run_wb(emu, build, out, card0):
 
 # hl_pp's per-hue Hue / Lightness (slot +0..+23, -7..7, on when +31 & 2) into the COLOR stage's 12 output records,
 # entered at hl_pp_cb, after its color_builder call, on a fake context C at B+0x200, output O at B+0x1000.
-# Keep HL_HUE, HL_LIGHT and HL_PERM in sync with hl_lut in firmware/src/editor.s.
+# Keep HUE_TAB in sync with hue_tab, HL_LIGHT and HL_PERM with hl_lut in firmware/src/editor.s.
 HL = 'hue-lightness-follows-the-look'
-HL_HUE = [7000 - 1000 * i for i in range(15)]
+HUE_TAB = [  # #172: hue raw per UI colour (rows) and step -7..7 (columns), = hue_tab in firmware/src/editor.s
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+    [6020, 5160, 4300, 3440, 2580, 1720, 860, 0, -860, -1720, -2580, -3440, -4300, -5160, -6020],
+]
 HL_LIGHT = [-300, -250, -200, -150, -100, -50, -25, 0, 25, 50, 100, 150, 200, 250, 300]
 HL_PERM = [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]
 HL_REC, HL_REC_STEP, HL_FILL = 854, 24, 0x55     # O + 854: record 0's hue field, then lightness at +4
@@ -2202,7 +5552,7 @@ def run_hl(emu, build, out, card0):
         want = bytearray([HL_FILL] * span)
         if slot == 0:
             for r, w in enumerate(HL_PERM):
-                struct.pack_into('<H', want, HL_REC_STEP * r, HL_HUE[HL_LOOK[w] + 7] & 0xffff)
+                struct.pack_into('<H', want, HL_REC_STEP * r, HUE_TAB[w][HL_LOOK[w] + 7] & 0xffff)
                 struct.pack_into('<H', want, HL_REC_STEP * r + 4, HL_LIGHT[HL_LOOK[12 + w] + 7] & 0xffff)
         got = bytes.fromhex(res[name]['mem'][0])
         if res[name]['regs']['pc'] != f"{sym['color_resume']:x}":
@@ -2216,118 +5566,16 @@ def run_hl(emu, build, out, card0):
     return HL, errors
 
 
-# #83: cr_el (gx_map, at a GUI state change while cr_on is 0) runs cr_rst only in a photo mode and once all ten sections
-# are copied; cr_hp (the first shutter event) stays the fallback. om-emu sets the photo / movie switch only after its
-# start-up has passed the GUI's first state change, so a boot started in video cannot show the gate: this calls cr_el and
-# cr_hp directly. The mode as cr_el reads it: the code at the manager's +24 (ss_photo), the switch (UI_PSW) while that
-# code is 0 or before the manager's handle (rc_in) is seen. No tag in M (CR_TG 0): cr_rst only claims cr_on.
-CROPEL = 'crop-start-up-restore-photo-only'   # crop83-2: and cr_chk's limits (CROPCHK_CASES)
-UI_PSW, SECBITS, CR_TG = 0xa32d9d0d, 0xa32de590, 0x6295a6f0
-MC_VIDEO = 10
-# name, function, the code at +24 (None: as the session has it, P), UI_PSW (None: as it is), rc_in 0, SECBITS' low half,
-# cr_on, el_nc -> cr_rst reached, cr_dwh after (where: 1 start-up, 2 a shutter event)
-CROPEL_CASES = [
-    ('start-up, P', 'cr_el', None, None, False, 0x3ff, 0, 0, True, 1),
-    ('start-up, video', 'cr_el', MC_VIDEO, None, False, 0x3ff, 0, 0, False, 0),
-    ('start-up, code 0, movie switch', 'cr_el', 0, 1, False, 0x3ff, 0, 0, False, 0),
-    ('start-up, code 0, S&Q switch', 'cr_el', 0, 0, False, 0x3ff, 0, 0, False, 0),
-    ('start-up, code 0, photo switch', 'cr_el', 0, 2, False, 0x3ff, 0, 0, True, 1),
-    ('start-up, no handle, movie switch', 'cr_el', None, 1, True, 0x3ff, 0, 0, False, 0),
-    ('start-up, no handle, photo switch', 'cr_el', None, 2, True, 0x3ff, 0, 0, True, 1),
-    ('start-up, section 10 not copied', 'cr_el', None, 2, True, 0x1ff, 0, 0, False, 0),
-    ('start-up, already put back', 'cr_el', None, 2, True, 0x3ff, 1, 0, False, 0),
-    ('half-press fallback', 'cr_hp', None, 2, True, 0x3ff, 0, 0, True, 2),
-    ('half-press, already put back at start-up', 'cr_hp', None, 2, True, 0x3ff, 1, 0, False, 0),
-    ('half-press load inside the early load', 'cr_hp', None, 2, True, 0x3ff, 0, 1, False, 0),
-]
-# crop83-2: cr_chk (the shooting screen's updates after a start-up restore, and the first shutter event) with the crop
-# XPan: name, Image Aspect (M + 0x2c2), cr_usr, cr_nre, the code at +24 (None: P) -> sets it again (reaches ar_setv),
-# cr_rch after (1 still keeping, 0 stopped)
-CROPCHK_CASES = [
-    ('keep: XPan in place', 6, 0, 0, None, False, 1),
-    ('keep: 16:9 back', 3, 0, 0, None, True, 1),
-    ('keep: 16:9 back, set 3 times already', 3, 0, 3, None, False, 0),
-    ('keep: 16:9 back, in video', 3, 0, 0, MC_VIDEO, False, 1),
-    ('keep: a ratio picked since', 3, 1, 0, None, False, 0),
-    ('keep: 3:2 now', 2, 0, 0, None, False, 0),
-]
-
-
-def run_cropel(emu, build, out, card0):
-    """cr_el / cr_hp called as gx_map / nm_ex call them, for each CROPEL_CASES row: whether cr_rst runs, cr_on, cr_dwh."""
-    d = out / CROPEL
-    d.mkdir(parents=True, exist_ok=True)
-    sym = elf_symbols(build / 'p.elf')
-    missing = [n for n in ('cr_el', 'cr_hp', 'cr_rst', 'cr_on', 'cr_dwh', 'rc_in', 'el_nc', 'cr_chk', 'cr_rch', 'cr_crp',
-                           'cr_usr', 'cr_nre') if n not in sym]
-    if missing:
-        return CROPEL, [f'not in this build: {", ".join(missing)}']
-    word = lambda v: v.to_bytes(4, 'little').hex()
-    half = lambda v: v.to_bytes(2, 'little').hex()
-    at = lambda n: f'{sym[n]:#x}'
-    spec = []
-    for name, fn, code, psw, no_handle, secbits, on, nc, _, _ in CROPEL_CASES:
-        mem = [['B', 'dd'], ['B+1', f'={sym[fn]:#x}-B'], ['B+5', 'f014'],      # call fn,[d2,d3,a2,a3],20
-               [f'{CR_TG:#x}', word(0)], [at('cr_on'), f'{on:02x}'], [at('cr_dwh'), '00'], [at('el_nc'), f'{nc:02x}'],
-               [f'{SECBITS:#x}', half(secbits)], [at('cr_rch'), '00']]
-        if code is not None:
-            mem.append([f"W({at('rc_in')})+24", f'{code:02x}'])
-        if psw is not None:
-            mem.append([f'{UI_PSW:#x}', f'{psw:02x}'])
-        if no_handle:
-            mem.append([at('rc_in'), word(0)])
-        spec.append({'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 20000, 'mem': mem, 'count': [at('cr_rst')],
-                     'read': [[at('cr_on'), 1], [at('cr_dwh'), 1]],
-                     'restore': [[f'{SECBITS:#x}', half(0x3ff)], [at('el_nc'), '00']]})
-    setv = int(f"{sym['ar_setv']:#x}" if 'ar_setv' in sym else '0x61085d05', 16)
-    chk = []
-    for name, aspect, usr, nre, code, _, _ in CROPCHK_CASES:    # stopped at ar_setv: the call is not run (SetValue
-        mem = [['B', 'dd'], ['B+1', f"={sym['cr_chk']:#x}-B"], ['B+5', 'f018'],   # waits for the settings task)
-               [at('cr_rch'), '01'], [at('cr_crp'), '06'], [at('cr_usr'), f'{usr:02x}'], [at('cr_nre'), word(nre)],
-               ['0x629209c2', f'{aspect:02x}'], [f"W({at('rc_in')})+24", f'{code if code is not None else 1:02x}']]
-        chk.append({'name': name, 'pc': 'B', 'stop': ['B+7', f'{setv:#x}'], 'max': 20000, 'mem': mem,
-                     'read': [[at('cr_rch'), 1]], 'restore': [['0x629209c2', '03'], [at('cr_rch'), '00'], [at('cr_self'), '00']]})
-    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', chk + spec)    # cr_chk's first: the cr_el cases zero rc_in
-    if isinstance(res, str):
-        return CROPEL, [res]
-    errors = []
-    for name, aspect, usr, nre, code, sets, rch in CROPCHK_CASES:
-        r = res[name]
-        pc = int(r['regs']['pc'], 16)
-        if r['steps'] >= 20000:
-            errors.append(f'{name}: cr_chk did not return (out.json)')
-        elif (pc == setv) != sets:
-            errors.append(f'{name}: {"sets" if pc == setv else "does not set"} the crop again, want {"yes" if sets else "no"}')
-        elif not sets and int(r['mem'][0], 16) != rch:
-            errors.append(f'{name}: cr_rch {int(r["mem"][0], 16)}, want {rch}')
-    for name, fn, code, psw, no_handle, secbits, on, nc, runs, where in CROPEL_CASES:
-        r = res[name]
-        if r['steps'] >= 20000:
-            errors.append(f'{name}: {fn} did not return (out.json)')
-            continue
-        hits = r['count'][0]
-        on_after, where_after = (int(m, 16) for m in r['mem'])
-        if hits != int(runs):
-            errors.append(f'{name}: cr_rst ran {hits} times, want {int(runs)} (out.json)')
-        if on_after != (1 if runs or on else 0):
-            errors.append(f'{name}: cr_on {on_after}, want {1 if runs or on else 0}')
-        if where_after != where:
-            errors.append(f'{name}: cr_dwh {where_after}, want {where}')
-    return CROPEL, errors
-
-
-
 # Live look (2026-11-18): the camera's development function 0x605196b4, run whole on a fake live-view job (request
 # R+14 0x0030, the RGB stage's curve cache at R+1524 as a live job has it), one pass a case on the same output O. The
 # camera rebuilds O's tone tables only when C+60 asks; lv_ref (from hook_mx, the function's first stage) sets bit 3
 # (8) on the pass after a change of a tone input of ours (split toning, Tone Balance, Blacks / Whites, the curves).
 LIVE = 'live-view-tone-tables-follow-a-change'
-DEV_FN = 0x605196b4
 LIVE_TONE = 8
 LIVE_SPLIT_A, LIVE_SPLIT_B = bytes([8, 5, 1, 5]), bytes([3, 2, 1, 5])   # COLOR 1's slot +55..+58
 # name: (pokes before the pass, C+60 before, C+60 after, the tables: 'same' as the last pass, 'new', or None)
 LIVE_CASES = [
-    ('first', [['P+87', LIVE_SPLIT_A.hex()]], 0, 0, 'new'),
+    ('first', [['P+87', LIVE_SPLIT_A.hex()]], 0, LIVE_TONE, 'new'),
     ('unchanged', [], 0, 0, 'same'),
     ('hue-only', [['P+32', '02']], 0, 0, 'same'),
     ('split-toning', [['P+87', LIVE_SPLIT_B.hex()]], 0, LIVE_TONE, 'new'),
@@ -2338,9 +5586,24 @@ LIVE_CASES = [
     ('other-bits-kept', [['P+88', '04']], 0x40, 0x40 | LIVE_TONE, 'new'),
     ('still', [['P+88', '03'], ['B+0x40e', '0010']], 0, 0, None),
     ('live-after-still', [['B+0x40e', '3000']], 0, LIVE_TONE, None),
-    ('video', [['P+88', '01'], ['B+0x300+24', f'{VIDEO_MODE:02x}']], 0, 0, 'same'),
+    ('video', [['P+88', '01'], ['B+0x300+24', f'{VIDEO_MODE:02x}']], 0, LIVE_TONE, 'new'),
+    ('video-split-toning', [['P+88', '05']], 0, 0, 'same'),
+    ('video-blacks', [['P+79', '05']], 0, LIVE_TONE, 'same'),
+    ('video-unchanged', [], 0, 0, 'same'),
 ]
 LIVE_LAST_PHOTO = [['P+88', '03']]       # the look 'live-after-still' built (video's change is not one of ours)
+
+
+def live_job(sym):
+    """-> (cv_ram's live[0] address, the memory of a fake live-view job: run DEV_FN on it at B with a0 = B+0x200)"""
+    live0 = f'{sym["cv_ram"] + CV_LIVE:#x}'
+    job = [['B', 'dd'], ['B+1', f'={DEV_FN:#x}-B'], ['B+5', 'f030'],
+           ['B+0x200', '00' * 0x100], ['B+0x400', '00' * 0x800], ['B+0x1000', '00' * 0x1000],
+           ['B+0x204', '=B+0x400'], ['B+0x20c', '=B+0x1000'], ['B+0x230', '=11'],
+           ['B+0x408', '00000b00'], ['B+0x40e', '3000'], ['B+0x400+1660', '40143018' * 2],
+           ['B+0x400+1524', '=B+0x3000'], ['B+0x3000', '00' * 0x1800],
+           [f'{sym["rc_in"]:#x}', '=B+0x300'], ['B+0x300', '00' * 32], ['B+0x300+24', f'{PHOTO_MODE:02x}']]
+    return live0, job
 
 
 def run_livelook(emu, build, out, card0):
@@ -2351,13 +5614,7 @@ def run_livelook(emu, build, out, card0):
     d = out / LIVE
     d.mkdir(parents=True, exist_ok=True)
     sym = elf_symbols(build / 'p.elf')
-    live0 = f'{sym["cv_ram"] + CV_LIVE:#x}'
-    job = [['B', 'dd'], ['B+1', f'={DEV_FN:#x}-B'], ['B+5', 'f030'],
-           ['B+0x200', '00' * 0x100], ['B+0x400', '00' * 0x800], ['B+0x1000', '00' * 0x1000],
-           ['B+0x204', '=B+0x400'], ['B+0x20c', '=B+0x1000'], ['B+0x230', '=11'],
-           ['B+0x408', '00000b00'], ['B+0x40e', '3000'], ['B+0x400+1660', '40143018' * 2],
-           ['B+0x400+1524', '=B+0x3000'], ['B+0x3000', '00' * 0x1800],
-           [f'{sym["rc_in"]:#x}', '=B+0x300'], ['B+0x300', '00' * 32], ['B+0x300+24', f'{PHOTO_MODE:02x}']]
+    live0, job = live_job(sym)
     clean = [['P+32', '00'], ['P+65', '00'], ['P+79', '00'], ['P+87', '00000000'], [live0, bytes(CV_SLOTS).hex()]]
     read = [['B+0x1000+1252', 3 * TABLE_BYTES], ['B+0x23c', 4], ['B+0x1000+3828', 4]]
     def case(name, mem, c60):
@@ -2387,23 +5644,153 @@ def run_livelook(emu, build, out, card0):
             errors.append(f'{name}: the tables changed on a pass that should keep them (out.json)')
         if want_t == 'new' and t == last:
             errors.append(f'{name}: the tables were not rebuilt with the new look (out.json)')
-        if name == 'blacks' and word(r['mem'][2]) != base + 0x1000 + 3832:
-            errors.append(f'blacks: O+3828 is {word(r["mem"][2]):#x}, not O+3832: the LUT was not remapped (out.json)')
+        if name in ('blacks', 'video-blacks') and word(r['mem'][2]) != base + 0x1000 + 3832:
+            errors.append(f'{name}: O+3828 is {word(r["mem"][2]):#x}, not O+3832: the LUT was not remapped (out.json)')
         if name == 'fresh-job' and t != built:
             errors.append('fresh-job: a full build of the last look differs from the tables the bit-set pass built '
                           '(out.json)')
-        if want_c60 and want_c60 & LIVE_TONE:
+        if want_c60 and want_c60 & LIVE_TONE and not name.startswith('video'):
             built = t
         last = t
     return LIVE, errors
 
 
-# crop83-3: the camera saves M without a callback while it runs too (camera, test 8: two in a power-on), and that write
-# goes out of the RAM image, so cr_sin patches the live Image Aspect to the crop's base; until crop83-3 it stayed there
-# (16:9 on the screen) and the power-off save sealed no tag. Boot 1 sets XPan and calls the camera's own save
-# (0x60061183, a0 = M, a1 = 0) as its store task would: XPan again right after it, the tag written; boot 2 starts in XPan.
+# The tone tables over many live view passes (#216): after each pass an output's tables are the model's for the active
+# COLOR's look and the job's curve. Equal R, G and B curves were bent again on every pass, a change was missed with more
+# than four outputs in turn, and a change of COLOR alone was not seen. A rebuild of a look already built (and only
+# that) goes through the camera's copier with no bend of ours. The copier also takes the curve's parameters (O+188, +192,
+# +452): they stay the camera's. A curve in RAM can change in place, so its tables are never kept.
+LIVETONE = 'live-view-tone-tables-stay-right-over-passes'
+COLOR_NOW = 0x62959978                   # setting 63153, the active COLOR 1..4 (a byte in the settings' RAM image)
+LT_OUTS = 10                             # outputs in turn: more than lv_tab keeps
+LT_NONE, LT_SPLIT = (bytes(4), 0, ((0,) * 6,) * 3), (LIVE_SPLIT_A, 2, ((0,) * 6,) * 3)
+LT_EQUAL = (bytes(4), 0, ((0, 0, 2, 4, 2, 0),) * 3)
+LT_ALL = (LIVE_SPLIT_B, -3, ((0, 0, 2, 4, 2, 0), (1, 0, -3, 4, 2, 0), (0, 0, -7, 7, -7, 7)))
+# R+1568: 0, or a record whose first word is the job's curve (a 16 byte header, 64 + 256 u16 entries)
+LT_REC, LT_RAM = 'B+0x340', 'B+0x4800'
+LT_NEAR = (LT_ALL[0], -4, LT_ALL[2])       # COLOR 2's look but for one step of Tone Balance: the two must not be taken as one
+LT_CURVES = {'normal': None, 'other': '0x6066c4dc', 'ram': LT_RAM, 'ram-2': LT_RAM}
+LT_PARAMS = [[188, 8], [452, 4]]          # the copier's other output, from the curve's header
+
+
+def ram_curve(gain):
+    """A curve of our own, its entries up to 4095 at 1 / gain of the range."""
+    fine, wide = [min(4095, i * gain) for i in range(64)], [min(4095, i * 16 * gain) for i in range(256)]
+    return (bytes(range(gain, gain + 16)) + struct.pack('<320H', *fine, *wide)).hex()
+
+
+LT_RAM_DATA = {'ram': ram_curve(1), 'ram-2': ram_curve(2)}
+
+
+def curve_pokes(curve):
+    if LT_CURVES[curve] is None:
+        return [['B+0x400+1568', '00000000']]
+    data = [[LT_RAM, LT_RAM_DATA[curve]]] if curve in LT_RAM_DATA else []
+    return data + [[LT_REC, '00' * 32], [LT_REC, f'={LT_CURVES[curve]}'], ['B+0x400+1568', f'={LT_REC}']]
+
+
+# name: (the passes' output, the look of COLOR 1 or None (kept), other pokes, C+60 before, bends wanted (None: any))
+LIVETONE_CASES = [
+    ('equal', 0, LT_EQUAL, {}, 0, 1), ('equal-2', 0, None, {}, 0, 0), ('equal-3', 0, None, {}, 0, 0),
+    ('equal-rebuild', 0, None, {}, LIVE_TONE, 0), ('equal-kept', 0, None, {}, 0, 0),
+    ('all', 0, LT_ALL, {}, 0, 1), ('all-kept', 0, None, {}, 0, 0), ('all-rebuild', 0, None, {}, LIVE_TONE, 0),
+    ('other-curve', 0, None, {'curve': 'other'}, 0, 1), ('other-curve-rebuild', 0, None, {}, LIVE_TONE, 0),
+    ('first-curve-again', 0, None, {'curve': 'normal'}, 0, 1),
+    ('ram-curve', 0, None, {'curve': 'ram'}, 0, 1), ('ram-curve-rebuild', 0, None, {}, LIVE_TONE, 1),
+    ('ram-curve-changed', 0, None, {'curve': 'ram-2'}, LIVE_TONE, 1), ('after-ram', 0, None, {'curve': 'normal'}, 0, 0),
+    ('none', 0, LT_NONE, {}, 0, 0), ('split', 0, LT_SPLIT, {}, 0, 1),
+    ('color-2', 0, None, {'color': 2}, 0, 1), ('color-2-kept', 0, None, {}, 0, 0), ('color-1', 0, None, {'color': 1}, 0, 1),
+    ('near', 0, LT_NEAR, {}, 0, 1), ('near-color-2', 0, None, {'color': 2}, 0, 1), ('near-back', 0, None, {'color': 1}, 0, 1),
+    ('unseen-change', 0, LT_SPLIT, {'films': False}, LIVE_TONE, 1), ('seen-again', 0, None, {'films': True}, 0, 0),
+    ('video', 0, None, {'video': True}, LIVE_TONE, 0), ('photo-again', 0, None, {'video': False}, LIVE_TONE, 0),
+    *[(f'turn-1-{i}', i, None, {}, 0, 0) for i in range(1, LT_OUTS)],
+    *[(f'turn-2-{i}', i, LT_ALL if i == 0 else None, {}, 0, None) for i in range(LT_OUTS)],
+    *[(f'turn-3-{i}', i, LT_EQUAL if i == 0 else None, {}, 0, None) for i in range(LT_OUTS)],
+]
+LT_COLOR2 = LT_ALL
+
+
+def look_pokes(look, k, live0):
+    slot, balance, curves = look
+    cv = bytes(v & 255 for ch in curves for v in ch)
+    return [[f'P+{87 + 64 * k}', slot.hex()], [f'P+{65 + 64 * k}', f'{balance & 255:02x}'],
+            [hex(int(live0, 16) + k * (CV_SLOTS // 4)), cv.hex()]]
+
+
+def look_tables(base, look, st_k):
+    slot, balance, curves = look
+    k = [[st_k[3 * col + ch] * tone_strength(s8(code)) if col < 12 else 0 for ch in range(3)]
+         for col, code in (slot[0:2], slot[2:4])]
+    return look_model(base, *k, balance, curves)
+
+
+def run_livetone(emu, build, out, card0):
+    d = out / LIVETONE
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    live0, job = live_job(sym)
+    # each output and its curve cache (R+1524) in the stack's free space below B
+    outs = ['B+0x1000'] + [f'B-{0x3000 * i:#x}' for i in range(1, LT_OUTS)]
+    caches = ['B+0x3000'] + [f'{o}+0x1000' for o in outs[1:]]
+    job = job + [[a, '00' * 0x2f00] for a in outs[1:]]
+    zero = look_pokes(LT_NONE, 0, live0) + look_pokes(LT_NONE, 1, live0) + [[hex(COLOR_NOW), '01'], ['P+79', '0000']]
+    def case(name, i, mem, c60):
+        mem = mem + [['B+0x20c', f'={outs[i]}'], ['B+0x400+1524', f'={caches[i]}'],
+                     ['B+0x23c', c60.to_bytes(4, 'little').hex()]]
+        return {'name': name, 'pc': 'B', 'regs': {'a0': 'B+0x200'}, 'max': 5000000, 'mem': mem, 'stop': ['B+7'],
+                'count': [hex(sym['st_all'])], 'read': [[outs[i] + '+1252', 3 * TABLE_BYTES], [f'{sym["st_k"]:#x}', 36],
+                                                          *[[f'{outs[i]}+{a}', n] for a, n in LT_PARAMS]]}
+    spec = [case(f'base-{c}', 0, job + zero + curve_pokes(c), 0) for c in LT_CURVES]
+    look, curve, color, video, films, wants = LT_NONE, 'normal', 1, False, True, {}
+    for n, (name, i, new, more, c60, bends) in enumerate(LIVETONE_CASES):
+        mem = job + look_pokes(LT_COLOR2, 1, live0) if n == 0 else []
+        if new:
+            look, mem = new, mem + look_pokes(new, 0, live0)
+        curve, color, video = more.get('curve', curve), more.get('color', color), more.get('video', video)
+        films = more.get('films', films)
+        # films False: lv_ref does not run in this pass, and the camera rebuilds the tables on its own
+        mem = mem + curve_pokes(curve) + [[hex(COLOR_NOW), f'{color:02x}'], [f'{sym["cv_ok"]:#x}', f'{films:02x}'],
+                     ['B+0x300+24', f'{VIDEO_MODE if video else PHOTO_MODE:02x}']]
+        spec.append(case(name, i, mem, c60))
+        wants[name] = (curve, LT_NONE if video else look if color == 1 else LT_COLOR2, bends)
+    spec.append({'name': 'reset', 'pc': 'B', 'stop': ['B'], 'max': 1, 'mem': zero})
+    res = run_ncall(emu, build, d, card0, 's1 ncall', spec)
+    if isinstance(res, str):
+        return LIVETONE, [res]
+    errors = []
+    base = {c: u16s(res[f'base-{c}']['mem'][0])[:TABLE_ENTRIES] for c in LT_CURVES}
+    params = {c: res[f'base-{c}']['mem'][2:] for c in LT_CURVES}
+    if len({*map(tuple, base.values())}) < len(base) or params['normal'] == params['other']:
+        errors.append('two of the curves are the same: the test shows nothing (out.json)')
+    for name, (curve, want_look, bends) in wants.items():
+        r = res[name]
+        if r['steps'] >= 5000000:
+            errors.append(f'{name}: the development function did not return (out.json)')
+            continue
+        got, want = u16s(r['mem'][0]), look_tables(base[curve], want_look, [s8(b) for b in bytes.fromhex(r['mem'][1])])
+        if got != want:
+            bad = [k for k in range(len(want)) if got[k] != want[k]]
+            errors.append(f'{name}: {len(bad)} table entries differ from the model, the first {bad[0]}: {got[bad[0]]}, '
+                          f'want {want[bad[0]]} (out.json)')
+        if r['mem'][2:] != params[curve]:
+            errors.append(f"{name}: the curve's parameters are {r['mem'][2:]}, want {params[curve]} (out.json)")
+        if bends is not None and r['count'][0] != bends:
+            errors.append(f'{name}: the tables were bent {r["count"][0]} times, want {bends} (out.json)')
+    return LIVETONE, errors
+
+
+# The photo / movie switch (UI_PSW), the sections-copied bits (SECBITS), a video shooting-mode code: for fnlel below.
+UI_PSW, SECBITS = 0xa32d9d0d, 0xa32de590
+MC_VIDEO = 10
+
+
+# crop83-3 / built-in 1: the camera saves M without a callback while it runs too (camera, crop83-2 test 8: two in a
+# power-on), from the RAM image. Until built-in 1 our hook patched the live Image Aspect to the crop's base for it and
+# put it back after. Now nothing of ours is in that write: boot 1 sets XPan and calls the camera's own save (0x60061183,
+# a0 = M, a1 = 0) as its store task would: XPan stays in both copies, no tag is written (M + 0x39ff0 stays 0), the saved
+# settings hold XPan, and boot 2 starts in it.
 CROPSAVE = 'crop-kept-over-a-save-of-m-while-on'
-STORE_WRITE, CR_MH = 0x60061183, 0xa32bb920
+STORE_WRITE, CR_MH, CR_TG = 0x60061183, 0xa32bb920, 0x6295a6f0
 
 
 def run_cropsave(emu, build, out, card0):
@@ -2417,24 +5804,82 @@ def run_cropsave(emu, build, out, card0):
     nc = (('NCALL', str(d / 'spec.json')), ('NOUT', str(d / 'out.json')))
     name, errors = run_test(CROPSAVE, [
         Boot(f's1 wait wait {PICK_ASPECT(6)} s1 wait wait {CROP_ASPECT_IS(6)} ncall wait wait {CROP_ASPECT_IS(6)} '
-             f's1 wait wait {CROP_ASPECT_IS(6)} poweroff', env=nc, expect=[CROP_SAVES(r'\d+', 1, '43520006')]),
-        Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait poweroff', expect=[CROP_LINE('43520006', AT_START_UP, 3, 6, 6, 6)]),
+             f's1 wait wait {CROP_ASPECT_IS(6)} poweroff', env=nc, expect=[CROP_NOW(6)], saved=CROP_SAVED(6)),
+        Boot(f'wait wait {CROP_ASPECT_IS(6)} s1 wait wait poweroff', expect=[CROP_NOW(6)]),
     ], emu, build, card0, out)
     if (d / 'out.json').exists():
         o = json.loads((d / 'out.json').read_text())['out'][0]
         if o['steps'] >= 20000000:
             errors.append('the store write did not return (out.json)')
-        elif o['mem'] != ['06', '06', '06005243']:
-            errors.append(f'right after the save: Image Aspect copies and tag {o["mem"]}, want 06, 06, 06005243 (out.json)')
+        elif o['mem'] != ['06', '06', '00000000']:
+            errors.append(f'right after the save: Image Aspect copies and tag {o["mem"]}, want 06, 06, 00000000 (out.json)')
     return CROPSAVE, errors
 
 
-# glow-shots-2: hl_run gives its CPU back between lock groups (hl_yld) only while the shutter button is half-pressed
+# #220: stock reads of Image Aspect that only know the camera's own ratios, each run from just before its read to just
+# after it (or after its scaling), with the setting's bytes at each ratio. A crop must give what the ratio it sits inside
+# gives (5:4 -> 4:3, XPan / 21:9 -> 16:9), a stock ratio what it gives without us. The panels' and the sequential
+# screen's reads are inside screens om-emu does not open by itself, so their code is called directly.
+CROPREAD = 'crop-in-the-stock-reads-of-image-aspect'
+CROPREAD_BYTES = (0x629209c2, 0x62952b58)          # Image Aspect as the getters read it
+CROPREAD_BASE = {1: 1, 2: 2, 3: 3, 4: 4, 5: 1, 6: 3, 7: 3, 9: 9, 10: 10}
+CROPREAD_AT = 'B+0x400'
+# name -> (start, end, registers, where the value goes): `call` for the settings object, `mov 269,d0; calls (a2)`
+CROPREAD_VALUE = {
+    'panel-guide-1': (0x611e428e, 0x611e42a3, {}, 'SP+28'),
+    'panel-guide-2': (0x611eabd5, 0x611eabea, {}, 'SP+28'),
+    'panel-guide-3': (0x611d5178, 0x611d518c, {}, 'SP+16'),
+    'sequential-af-target-open': (0x6122bc1d, 0x6122bc32, {'d2': f'{CROPREAD_AT}-4'}, CROPREAD_AT),
+    'sequential-af-target-update-1': (0x6122c2aa, 0x6122c2bf, {'d2': CROPREAD_AT}, CROPREAD_AT),
+    'sequential-af-target-update-2': (0x6122c33a, 0x6122c34d, {'d2': '0'}, CROPREAD_AT)}
+# finishedAfUpdate 0x60c0dfa0, the place Magnify opens at after AF: from its read to setModeCoordinates' arguments, on a
+# point (50, 40) of a 320 x 240 area; the scaled point for each ratio as the camera's own code gives it.
+CROPREAD_POINT = {
+    'magnify-place': (0x60c0e207, {1: (71, 57), 2: (79, 56), 3: (79, 47), 4: (53, 57), 9: (40, 57), 10: (79, 45)}),
+    'magnify-place-on-a-16-9-output': (0x60c0e18e, {1: (66, 40), 2: (58, 35), 3: (50, 30), 4: (66, 40), 9: (66, 40),
+                                                    10: (50, 30)})}
+CROPREAD_POINT_END = 0x60c0e2c2
+
+
+def run_cropread(emu, build, out, card0):
+    """Each CROPREAD_VALUE / CROPREAD_POINT stretch at each ratio: the value or the point its base gives."""
+    d = out / CROPREAD
+    d.mkdir(parents=True, exist_ok=True)
+    spec = []
+    def add(name, ratio, pc, end, regs, mem, read):
+        spec.append({'name': f'{name}:{ratio}', 'pc': f'{pc:#x}', 'stop': [f'{end:#x}'], 'max': 20000, 'regs': regs,
+                     'mem': [[f'{a:#x}', f'{ratio:02x}'] for a in CROPREAD_BYTES] + mem, 'read': [read],
+                     'restore': [[f'{a:#x}', '01'] for a in CROPREAD_BYTES]})
+    for ratio in CROPREAD_BASE:
+        for name, (pc, end, regs, at) in CROPREAD_VALUE.items():
+            mem = [['SP+28', f'={at}']] if name == 'sequential-af-target-update-2' else []
+            add(name, ratio, pc, end, regs, mem, [at, 4])
+        for name, (pc, _) in CROPREAD_POINT.items():
+            mem = [['SP+28', struct.pack('<2I', 320, 240).hex()], ['SP+44', struct.pack('<2h', 50, 40).hex()]]
+            add(name, ratio, pc, CROPREAD_POINT_END, {'d3': '2'}, mem, ['SP+44', 4])
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return CROPREAD, [res]
+    errors = []
+    for ratio, base in CROPREAD_BASE.items():
+        for name in [*CROPREAD_VALUE, *CROPREAD_POINT]:
+            r = res[f'{name}:{ratio}']
+            raw = bytes.fromhex(r['mem'][0])
+            got, want = (struct.unpack('<I', raw)[0], base) if name in CROPREAD_VALUE else \
+                (struct.unpack('<2h', raw), CROPREAD_POINT[name][1][base])
+            if r['steps'] >= 20000:
+                errors.append(f'{name} at ratio {ratio}: did not come to its end (out.json)')
+            elif got != want:
+                errors.append(f'{name} at ratio {ratio}: {got}, want {want} (out.json)')
+    return CROPREAD, errors
+
+
+# glow-shots-2: hr_run gives its CPU back between lock groups (hl_yld) only while the shutter button is half-pressed
 # (hl_hp, set by lg_pr through the uncached alias), until the photo's sleeps add up to HL_YUS (r1, 2026-11-20: was 800
 # sleeps; a held burst stretched a photo to 4.9 s). Called directly: button up, button held, 799 sleeps taking
 # 0.299 s (still sleeps: the count no longer caps), 0.3 s reached (returns, whatever the count); the sleep itself
 # (sdl_dly_tsk) is camera-only, so the call stops at it (hl_ydl). Then a boot: a release clears hl_hp (poked to 1
-# first). Halation's bytes with the new calls: halation-matches-the-model.
+# first). Halation's bytes with the new calls: halation-radius-matches-the-model.
 HLYIELD = 'halation-pauses-only-while-half-pressed'
 HL_YUS = 300000
 
@@ -2585,6 +6030,8 @@ def run_pbfilm(emu, build, out, card0):
 
 
 
+# menu-order: these pictures are Channel Swap's left cells now (mkicons swap_cell: IC_RZ0 .. + 3 Off..R-B, IC_RZS / + 1
+# GBR / BRG; 21, 22 unused), the Halation Radius row being out of the list. The checks are the same.
 # r4 (2026-11-20, owner: "Yes, build them"): the Halation Radius row's pictures. The picture hook's chain (ar_ic: the
 # body diagrams, the arrows, crop's labels cr_ic, then ic_get) called for the left cells IC_RZ0 .. + 3 and the strip
 # cells IC_RZS .. + 3 must answer ic_ent 15..22, whose descriptors hold mkicons' pictures (82 x 62 left, 100 x 76
@@ -2594,11 +6041,50 @@ HLRZPICS = 'halation-radius-pictures-as-drawn'
 
 
 def run_hlrzpics(emu, build, out, card0):
+    sym = elf_symbols(build / 'p.elf')
+    ids = [(sym['IC_RZ0'] + k, 15 + k) for k in range(4)] + [(sym['IC_RZS'] + k, 19 + k) for k in range(4)]
+    return pics_as_drawn(emu, build, out, card0, HLRZPICS, ids)
+
+
+# Black and white on the Color Channels row: its left cell (mkicons bw_cell) is picture 5, id IC_V1, 82 x 62 as swap_cell's;
+# the same lookup chain must answer it byte for byte. The Color Filter row's cell is the camera's own.
+SWBWPICS = 'channel-swap-bw-cell-pictures-as-drawn'
+
+
+def run_swbwpics(emu, build, out, card0):
+    sym = elf_symbols(build / 'p.elf')
+    ids = [(sym['IC_V1'], 5)]
+    return pics_as_drawn(emu, build, out, card0, SWBWPICS, ids)
+
+
+# Camera, 2026-12-23: the blue of the Color Mix cell and the darkest square of the B&W cell were see-through. The left column draws
+# in palette 62, whose alphas are 80% for the stock blue (53) and 60 to 73% for four of the grays. Every index of our
+# left cells must be opaque in the build's palette, and the blue must be so on the screen (the layer's own copy, r g b
+# and 5 bits of alpha) with Picture Mode open.
+CELLOPAQUE = 'left-cells-have-no-see-through-colors'
+PAL62, PAL62_SCREEN = 0x614a67f0, 0x62b77cbd
+
+
+def run_cellopaque(emu, build, out, card0):
+    import rgbpics
+    main = (build / 'main.bin').read_bytes()
+    pal = struct.unpack_from('<128I', main, PAL62 - static_check.MAIN_BASE)
+    cells = {f'mkicons picture {k}': mkicons.CUSTOM[k]() for k in mkicons.CUSTOM} | {'Color Mix': rgbpics.mixcell()}
+    errors = [f'{n}: index {i} is {pal[i]:08x}' for n, a in cells.items() for i in sorted(set(a.flatten().tolist()) - {0})
+              if pal[i] >> 24 != 0xff]
+    d = out / CELLOPAQUE
+    d.mkdir(parents=True, exist_ok=True)
+    blue = PAL62_SCREEN + 4 * mkicons.SWAP_COL['B']
+    _, _, errs, _ = run_boot(emu, build, d, 1, Boot(f's1 wait wait ok wait ok wait expect:mem:{blue:x}=3334ff1f'), card0, {})
+    return CELLOPAQUE, errors + errs
+
+
+def pics_as_drawn(emu, build, out, card0, HLRZPICS, ids):
+    """ids [(picture id, PICTURES index)]: ar_ic for each must give ic_ent's entry, its descriptor and mkicons' bytes."""
     d = out / HLRZPICS
     d.mkdir(parents=True, exist_ok=True)
     sym = elf_symbols(build / 'p.elf')
     pics = mkicons.streams()
-    ids = [(sym['IC_RZ0'] + k, 15 + k) for k in range(4)] + [(sym['IC_RZS'] + k, 19 + k) for k in range(4)]
     spec = []
     for pid, k in ids:
         ent = sym['ic_ent'] + 4 * k
@@ -2697,54 +6183,1047 @@ def run_fddrive(emu, build, out, card0):
     return FDDRIVE, errors
 
 
-SETTLE = 'settle-ends-where-the-fixed-wait-ends'
-# Keys with no wait between them, so the driver's settle decides when each next key goes in.
-SETTLE_TOKENS = 's1 wait wait ok ok down down down info info info info main+1 sub+1 fhash:end s1 poweroff'
+# #114 (ourparhelion-collab; owner's camera, 2026-11-27): ART BKT on a film with Film Grain restarted the camera and saved
+# nothing; Grain off or ART BKT off: fine. ART BKT develops its Art Filters while the picture mode stays the COLOR, and
+# xb_gs (code block +56, the Soft Focus blend setup's wrapper) took Grain / Halation / Border / Shading from xb_slot
+# (the camera's picture mode), not from the job: an Art Filter's Soft Focus passes got our CPU grain. fix114-1: xb_gs
+# acts on COLOR jobs only (S+10276 -> job, job+5352 = 11). Called natively on a fake S with COLOR 1's Grain at 5,
+# stopped at the stock setup sf_stock: our path calls it with xb_gs's frame on the stack (sp lower), the stock path jumps
+# to it with sp as at the call. The restart itself needs a still: camera-only (research/TESTING.md, "Past regressions").
+ARTBKT = 'art-filter-job-takes-no-film-grain'
+ARTBKT_SF_STOCK = 0x604be2aa
+ARTBKT_CASES = [('color-job', 11, True), ('art-filter-job', 0x01010065, False), ('no-job', None, False)]
 
 
-def run_settle(emu, build, out, card0):
-    """The same keys from a blank camera, once with the driver's settle and once with its fixed wait (SETTLE=0):
-    every step's state, the last screen and the debug log are the same."""
-    d = out / SETTLE
-    runs = {}
-    for name, env in (('settle', ()), ('fixed', (('SETTLE', '0'),))):
-        (d / name).mkdir(parents=True, exist_ok=True)
-        (d / name / 'nv.bin').unlink(missing_ok=True)
-        _, lines, errs, fatal = run_boot(emu, build, d / name, 1, Boot(SETTLE_TOKENS, env=env), card0, {})
-        if fatal or errs:
-            return SETTLE, [f'{name}: {e}' for e in [fatal, *errs] if e]
-        steps = json.loads((d / name / 'boot1.json').read_text())['log']
-        screen = [l for l in (d / name / 'boot1.log').read_text().splitlines() if l.startswith('FHASH ')]
-        runs[name] = steps, screen, lines
+def run_artbkt(emu, build, out, card0):
+    sym, xb = elf_symbols(build / 'p.elf'), elf_symbols(build / 'xb10000000.elf')
+    target = f"W(P+{sym['XPTR']})+{xb['xb_gs'] - 0x10000000:#x}"
+    grain = 'P+32+53'                                        # COLOR 1's Film Grain level
+    def case(name, key):
+        mem = [['B', 'fcff'], ['B+2', f'=({target})-B'], ['B+0x200+5352', f'={key or 0}'],   # calls xb_gs
+               ['B+0x100+10276', '=B+0x200' if key is not None else '=0'], [grain, '05']]
+        return {'name': name, 'pc': 'B', 'stop': [f'{ARTBKT_SF_STOCK:#x}'], 'max': 20000, 'mem': mem,
+                'regs': {'a0': 'B+0x100'}, 'restore': [[grain, '00']]}
+    spec = [case(n, k) for n, k, _ in ARTBKT_CASES]
+    d = out / ARTBKT
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return ARTBKT, [res]
+    sp = int(json.loads((d / 'out.json').read_text())['SP'], 16)
     errors = []
-    for what, a, b in zip(('step states', 'last screen', 'debug log'), runs['settle'], runs['fixed']):
-        if a != b:
-            errors.append(f'{what} differ between settle and fixed wait ({SETTLE}/settle, {SETTLE}/fixed)')
-    return SETTLE, errors
+    for name, _, ours in ARTBKT_CASES:
+        r = res[name]
+        if r['steps'] >= 20000:
+            errors.append(f'{name}: xb_gs did not reach the stock setup (out.json)')
+            continue
+        got = int(r['regs']['sp'], 16)
+        if got > sp or (got < sp) != ours:
+            errors.append(f"{name}: {'our passes' if got < sp else 'the stock setup'} (sp {got:x}, at the call {sp:x}), "
+                          f"not {'our passes' if ours else 'the stock setup'}")
+    return ARTBKT, errors
+
+
+# #217 (camera, 2026-12-22): the first photo of a burst got the CPU grain on top of its grain texture and took 4165 ms.
+# xb_gs asked xb_tx, which the next photo's set-up (xb_su) clears. It now asks the photo's own job (job+8324, its texture
+# object). Called as in ARTBKT, COLOR 1 with Grain only: the stock setup alone, or our passes (the CPU grain).
+GRAINJOB = 'grain-stays-with-its-photo-in-a-burst'
+GRAINJOB_CASES = [   # name, the job's texture object, xb_tx as another photo left it, CPU grain wanted
+    ('texture-and-the-next-photo-set-up', 0x60000000, 0, False), ('texture', 0x60000000, 2, False),
+    ('no-texture-and-another-photo-has-one', 0, 2, True), ('no-texture', 0, 0, True)]
+
+
+def run_grainjob(emu, build, out, card0):
+    sym, xb = elf_symbols(build / 'p.elf'), elf_symbols(build / 'xb10000000.elf')
+    at = lambda name: f"W(P+{sym['XPTR']})+{xb[name] - 0x10000000:#x}"
+    grain = 'P+32+53'                                        # COLOR 1's Film Grain level
+    spec = [{'name': name, 'pc': 'B', 'stop': [f'{ARTBKT_SF_STOCK:#x}'], 'max': 20000, 'regs': {'a0': 'B+0x100'},
+             'mem': [['B', 'fcff'], ['B+2', f"=({at('xb_gs')})-B"], ['B+0x3000+5352', '=11'], ['B+0x3000+8324', f'={texture}'],
+                     ['B+0x100+10276', '=B+0x3000'], [at('xb_tx'), f'{tx:02x}'], [grain, '05']],
+             'restore': [[grain, '00'], [at('xb_tx'), '00']]} for name, texture, tx, _ in GRAINJOB_CASES]
+    d = out / GRAINJOB
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return GRAINJOB, [res]
+    sp = int(json.loads((d / 'out.json').read_text())['SP'], 16)
+    errors = []
+    for name, _, _, cpu_grain in GRAINJOB_CASES:
+        got = int(res[name]['regs']['sp'], 16)
+        if res[name]['steps'] >= 20000 or got > sp or (got < sp) != cpu_grain:
+            errors.append(f"{name}: want {'the CPU grain' if cpu_grain else 'no CPU grain'} (sp {got:x}, at the call {sp:x})")
+    return GRAINJOB, errors
+
+
+# #214: cr_bdc (the Border's area) on a made-up job and a 5184 x 3888 buffer, with the camera at XPan.
+PHOTOASPECT = 'border-area-takes-the-photos-own-aspect'
+PHOTOASPECT_CAMERA = 6                                    # Image Aspect: XPan
+PHOTOASPECT_CASES = [   # name, the job's callback, a context, a capture record, the photo's aspect, the aspect wanted (0: no Border)
+    ('raw-developed-to-21-9', CR_CALLBACKS[0], True, True, 7, 7), ('raw-developed-to-4-3', CR_CALLBACKS[0], True, True, 1, 1),
+    ('other-callback-3-4', CR_CALLBACKS[1], True, True, 9, 9), ('shot-at-3-2', CR_CALLBACKS[0], True, True, 2, 2),
+    ('unset-aspect', CR_CALLBACKS[0], True, True, 0, 0), ('unknown-aspect', CR_CALLBACKS[0], True, True, 10, 0),
+    ('unknown-callback', 0x60554a60, True, True, 7, 0), ('no-context', CR_CALLBACKS[0], False, True, 7, 0),
+    ('no-record', CR_CALLBACKS[0], True, False, 7, 0)]
+
+
+def run_photoaspect(emu, build, out, card0):
+    sys.path.insert(0, str(REPO / 'research' / 'border'))
+    import model
+    sym = elf_symbols(build / 'p.elf')
+    W, H, bus = 5184, 3888, 0x1000000
+    half = lambda *v: struct.pack(f'<{len(v)}I', *v).hex()
+    misses_at = f"{sym['pt_na']:#x}" if 'pt_na' in sym else 'B+0x500'
+    spec = []
+    for name, callback, context, record, aspect, _ in PHOTOASPECT_CASES:
+        spec.append({'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 20000, 'regs': {'a0': 'B+0x400', 'a1': 'B+0x100', 'd0': W},
+                     'mem': [['B', 'dd'], ['B+1', '=(B+0x10)-B'], ['B+5', 'f01c'], ['B+0x10', 'dc'],
+                             ['B+0x11', f"={sym['cr_bdc']:#x}-(B+0x10)"], ['B+0x408', half(W // 2, H, 2 * W, bus)],
+                             ['B+0x104', f'={callback:#x}'], ['B+0x108', '=B+0x200' if context else '=0'],
+                             ['B+0x214', f'=B+0x300-{CR_CAPA}' if record else '=0'], ['B+0x300', f'{aspect:02x}'],
+                             [f'{CROPXMP_A1:#x}', f'{PHOTOASPECT_CAMERA:02x}'], [misses_at, half(0)]],
+                     'read': [['B+0x408', 16], [misses_at, 4]], 'restore': [[f'{CROPXMP_A1:#x}', '01']]})
+    d = out / PHOTOASPECT
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return PHOTOASPECT, [res]
+    errors = []
+    for name, _, _, _, _, want in PHOTOASPECT_CASES:
+        r = res[name]
+        if r['steps'] >= 20000:
+            errors.append(f'{name}: cr_bdc did not end (out.json)')
+            continue
+        misses, = struct.unpack('<I', bytes.fromhex(r['mem'][1]))
+        if misses != (want == 0):
+            errors.append(f'{name}: the debug log counts {misses} missing aspects, not {int(want == 0)}')
+        if not want:
+            if int(r['regs']['d0'], 16):
+                errors.append(f"{name}: a Border {int(r['regs']['d0'], 16)} px wide for an unknown aspect, not none")
+            continue
+        x0, y0, Wc, Hc = model.crop_area(W, H, want)
+        got = (int(r['regs']['d0'], 16), *struct.unpack('<4I', bytes.fromhex(r['mem'][0])))
+        if got != (Wc, Wc // 2, Hc, 2 * W, bus + y0 * 2 * W + 4 * x0):
+            errors.append(f'{name}: the area is {got[0]} x {got[2]}, not {Wc} x {Hc}, or not in its place {got}')
+        mr, mp = model.margins(x0, y0, Wc, Hc, W, H)      # in a register: another photo's pass would change a global
+        if int(r['regs']['d1'], 16) != (mr | mp << 16):
+            errors.append(f"{name}: the margins past the cut are {r['regs']['d1']}, not {mr} rows, {mp} pairs")
+    return PHOTOASPECT, errors
+
+
+# #214: xb_gs hands Halation and the Border the job of its own photo. Another photo's xb_gs can run between the two, so
+# the job must not come from a global. The stock setup is replaced by one that returns 0 at once.
+PHOTOJOB = 'photo-passes-get-their-own-photos-job'
+PHOTOJOB_CASES = [('halation', 'hl_sel', 30), ('border', 'bd_run', 50)]   # name, the pass, its level in the look slot
+
+
+def run_photojob(emu, build, out, card0):
+    sym, xb = elf_symbols(build / 'p.elf'), elf_symbols(build / 'xb10000000.elf')
+    xb_gs = f"W(P+{sym['XPTR']})+{xb['xb_gs'] - 0x10000000:#x}"
+    spec = [{'name': name, 'pc': 'B', 'stop': [f'{sym[fn]:#x}'], 'max': 20000, 'regs': {'a0': 'B+0x100'},
+             'mem': [['B', 'fcff'], ['B+2', f'=({xb_gs})-B'], ['B+0x100+10276', '=B+0x3000'], ['B+0x3000+5352', '=11'],
+                     ['B+0x3000+92', '=0x1000'], [f'{ARTBKT_SF_STOCK:#x}', '00f0fc'], [f'P+32+{level}', '05']],
+             'restore': [[f'P+32+{level}', '00']]} for name, fn, level in PHOTOJOB_CASES]
+    d = out / PHOTOJOB
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return PHOTOJOB, [res]
+    job = int(json.loads((d / 'out.json').read_text())['B'], 16) + 0x100
+    errors = []
+    for name, _, _ in PHOTOJOB_CASES:
+        r = res[name]
+        if r['steps'] >= 20000:
+            errors.append(f'{name}: xb_gs did not reach the pass (out.json)')
+        elif int(r['regs']['a1'], 16) != job:
+            errors.append(f"{name}: the pass got {r['regs']['a1']}, not its photo's job {job:x}")
+    return PHOTOJOB, errors
+
+
+# #31 fl7: fnl_el (the Fn lever's settings at the GUI's first state change, the end of start-up) called directly as
+# gx_map calls it. om-emu sets the photo / movie switch only after its start-up has passed that state change (as for
+# crop.s cr_el, #83), so a boot cannot show a start-up in video. It goes on to fnl_go (stopped there, not run) only in
+# a photo mode with the switch on photo and all ten sections in; once live it goes to the missed-move check (fnl_mv)
+# instead. name, the code at +24 (None: P as the session has it), UI_PSW, SECBITS' low half, fnl_live -> reaches
+# (None: neither, else 'fnl_go' / 'fnl_mv'; stopped there, not run)
+ARRD = 'arrow-with-a-removed-function-reads-off'
+ARRD_WIRE = [(50, 'ar_rd'), (51, 'ar_rd'), (52, 'ar_rd'), (53, 'ar_rd'), (47, 'fl_get'), (49, 'fl_get')]
+ARRD_MAP = [(682, 3200), (3428, 3200), (44, 3200), (9, 9), (475, 475), (3200, 3200)]
+
+
+def run_arrd(emu, build, out, card0):
+    """#213: sl_get, and so a press, sends the arrows' ids (50..53) to ar_rd and no other (Fn 47 and 49 go on to fl_get). ar_rd turns a
+    stored Keystone Comp. (682), Flicker Scan (3428) or REC (44), which do not work on an arrow, into Off (3200) and
+    leaves the other values."""
+    d = out / ARRD
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    missing = [n for n in ('sl_get', 'ar_getv', 'ar_rd', 'ar_rdv', 'ar_rdx', 'fl_get') if n not in sym]
+    if missing:
+        return ARRD, [f'not in this build: {", ".join(missing)}']
+    ends = {sym['ar_rd']: 'ar_rd', sym['fl_get']: 'fl_get'}
+    # the key dispatcher's getter (ar_getv): a press reads an arrow's function through ar_rd too
+    spec = [{'name': f'wire-{sid}', 'pc': f"{sym['sl_get']:#x}", 'stop': [f'{a:#x}' for a in ends], 'max': 20000,
+             'regs': {'d0': sid, 'a1': 'B+0x100'}} for sid, _ in ARRD_WIRE]
+    spec += [{'name': f'press-{sid}', 'pc': f"{sym['ar_getv']:#x}", 'stop': [f'{a:#x}' for a in ends], 'max': 20000,
+              'regs': {'d0': sid}} for sid, _ in ARRD_WIRE]
+    spec += [{'name': f'map-{v}', 'pc': f"{sym['ar_rdv']:#x}", 'stop': [f"{sym['ar_rdx']:#x}"], 'max': 20000,
+              'regs': {'d0': v, 'a1': 'B+0x100'}, 'read': [['B+0x100', 4]]} for v, _ in ARRD_MAP]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return ARRD, [res]
+    errors = []
+    for kind in ('wire', 'press'):
+        for sid, want in ARRD_WIRE:
+            got = ends.get(int(res[f'{kind}-{sid}']['regs']['pc'], 16))
+            if got != want:
+                errors.append(f'{kind}, id {sid}: goes to {got or "neither"}, want {want}')
+    for v, want in ARRD_MAP:
+        r = res[f'map-{v}']
+        got = struct.unpack('<I', bytes.fromhex(r['mem'][0]))[0] if r['steps'] < 20000 else None
+        if got != want:
+            errors.append(f'stored {v}: reads {got}, want {want}')
+    return ARRD, errors
+
+
+FNLEL = 'fn-lever-start-up-photo-only'
+FNLEL_CASES = [
+    ('photo switch, P', None, 2, 0x3ff, 0, 'fnl_go'),
+    ('photo switch, P, live', None, 2, 0x3ff, 1, 'fnl_mv'),
+    ('movie switch', None, 1, 0x3ff, 0, None),
+    ('movie switch, live', None, 1, 0x3ff, 1, None),
+    ('S&Q switch', None, 0, 0x3ff, 0, None),
+    ('photo switch, a video code', MC_VIDEO, 2, 0x3ff, 0, None),
+    ('section 10 not copied', None, 2, 0x1ff, 0, None),
+]
+
+
+def run_fnlel(emu, build, out, card0):
+    """fnl_el called as gx_map calls it, for each FNLEL_CASES row: whether it goes on to fnl_go."""
+    d = out / FNLEL
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    missing = [n for n in ('fnl_el', 'fnl_go', 'fnl_mv', 'fnl_live', 'rc_in') if n not in sym]
+    if missing:
+        return FNLEL, [f'not in this build: {", ".join(missing)}']
+    half = lambda v: v.to_bytes(2, 'little').hex()
+    ends = {sym['fnl_go']: 'fnl_go', sym['fnl_mv']: 'fnl_mv'}
+    spec = []
+    for name, code, psw, secbits, live, _ in FNLEL_CASES:
+        mem = [['B', 'dd'], ['B+1', f"={sym['fnl_el']:#x}-B"], ['B+5', 'f014'],     # call fnl_el,[d2,d3,a2,a3],20
+               [f'{UI_PSW:#x}', f'{psw:02x}'], [f'{SECBITS:#x}', half(secbits)], [f"{sym['fnl_live']:#x}", f'{live:02x}']]
+        if code is not None:
+            mem.append([f"W({sym['rc_in']:#x})+24", f'{code:02x}'])
+        spec.append({'name': name, 'pc': 'B', 'stop': ['B+7', *(f'{a:#x}' for a in ends)], 'max': 20000, 'mem': mem,
+                     'restore': [[f'{SECBITS:#x}', half(0x3ff)], [f'{UI_PSW:#x}', '02'],
+                                 [f"W({sym['rc_in']:#x})+24", '01'], [f"{sym['fnl_live']:#x}", '01']]})
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return FNLEL, [res]
+    errors = []
+    for name, code, psw, secbits, live, want in FNLEL_CASES:
+        r = res[name]
+        got = ends.get(int(r['regs']['pc'], 16))
+        if r['steps'] >= 20000:
+            errors.append(f'{name}: fnl_el did not return (out.json)')
+        elif got != want:
+            errors.append(f'{name}: {got or "stops"}, want {want or "stops"}')
+    return FNLEL, errors
+
+
+# Black and white (feature/color-processing): sw_bw, called directly on a matrix of ours (3 x 3 s16, 256 = 1.0) as mx_go
+# leaves it after the mix: every row becomes w x ours (w = the brightness of the camera's own filter matrix, (x + 128) >> 8),
+# so the camera's output has R = G = B; each row still sums to about 256, and d2 / d3 / a2 / a3 come back. d0 = the
+# filter byte (0..8 | (level XOR 2) << 4), and w is what LookLab's preview uses (webapp/src/data/bwfilters.json). The look of a photo is camera-only (om-emu has no photo pipeline).
+LVCODE = 'level-line-for-any-level-display-code'
+
+
+def run_lvcode(emu, build, out, card0):
+    """#167 lv15 (owner, lv14: in the viewfinder "if you switch to vertical or look down, the regular level gauges
+    come back"; the camera's log had byte 0 = 12, a code om-emu never sends): hz_upd called on a level display
+    variable (60) whose byte 0 is CODE, the camera level (om-emu's getter: landscape, valid), Level Gauge on Caduceus
+    (lv17): the line takes every
+    level display code (byte 0 becomes 2, the line's, and hz_on 1); no level display (0) and a code past them (255;
+    om-emu sends one of 15 or more at power-on with no level shown) stay the camera's."""
+    sym = elf_symbols(build / 'p.elf')
+    if 'hz_upd' not in sym or 'hz_on' not in sym:
+        return LVCODE, ['no level line (hz_upd) in this build']
+    stub = [['B', 'dd'], ['B+1', f"={sym['hz_upd']:#x}-B"], ['B+5', 'f028']]      # call hz_upd,[d2,d3,a2,a3],40
+    cases = [(c, f'code-{c}') for c in (2, 12, 13, 0, 255)]
+    spec = [{'name': n, 'pc': 'B', 'stop': ['B+7'], 'max': 50000000,
+             'mem': stub + [['B+0x100', bytes([c] + [0] * 15).hex()]], 'regs': {'a0': 'B+0x100'},
+             'read': [['B+0x100', 1], [f"{sym['hz_on']:#x}", 4]]} for c, n in cases]
+    d = out / LVCODE
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, f'{LEVEL_ON} ncall', spec)      # lv17: the line on first (Caduceus)
+    if isinstance(res, str):
+        return LVCODE, [res]
+    errors = []
+    for c, n in cases:
+        r = res[n]
+        if r['steps'] >= 50000000:
+            errors.append(f'{n}: hz_upd did not return (out.json)')
+            continue
+        b0, on = int(r['mem'][0], 16), struct.unpack('<I', bytes.fromhex(r['mem'][1]))[0]
+        want = (c, 0) if c in (0, 255) else (2, 1)
+        if (b0, on) != want:
+            errors.append(f'{n}: byte 0 {b0}, line shown {on}; not {want[0]}, {want[1]}')
+    return LVCODE, errors
+
+
+SWBW = 'channel-swap-bw-makes-every-row-the-same'
+BWF = json.loads((REPO / 'webapp/src/data/bwfilters.json').read_text())
+SWBW_W = {f | (lv ^ 2) << 4: BWF['filters'][f - 1][lv - 1] if f and lv else BWF['none'] for f in range(9) for lv in range(4)}
+SWBW_MIX = [[256 - 8 * 3 - 8 * 5, 8 * 3, 8 * 5], [8 * -2, 256 + 8 * 2 - 8 * 4, 8 * 4], [8 * 1, 8 * -6, 256 + 8 * 5]]
+SWBW_FLAT = [[256, 0, 0], [0, 256, 0], [0, 0, 256]]
+SWBW_CASES = [*((f'filter-{f}-flat', f, SWBW_FLAT) for f in SWBW_W), ('none-after-a-mix', 0, SWBW_MIX),
+              ('red-after-a-mix', 3, SWBW_MIX)]
+
+
+def run_swbw(emu, build, out, card0):
+    sym = elf_symbols(build / 'p.elf')
+    if 'sw_bw' not in sym:
+        return SWBW, ['no black and white (sw_bw) in this build']
+    keep = {'d2': '0x11111111', 'd3': '0x22222222', 'a2': '0x33333333', 'a3': '0x44444444'}
+    stub = [['B', 'dd'], ['B+1', f"={sym['sw_bw']:#x}-B"], ['B+5', 'f024']]      # call sw_bw,[d2,d3,a2,a3],36
+    m16 = lambda m: b''.join(struct.pack('<h', x) for r in m for x in r).hex()
+    spec = [{'name': n, 'pc': 'B', 'stop': ['B+7'], 'max': 5000, 'mem': stub + [['B+0x100', m16(m)]],
+             'regs': {'d0': str(sw), 'a0': 'B+0x100', **keep}, 'read': [['B+0x100', 18]]} for n, sw, m in SWBW_CASES]
+    d = out / SWBW
+    d.mkdir(parents=True, exist_ok=True)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return SWBW, [res]
+    errors = []
+    for n, sw, m in SWBW_CASES:
+        r = res[n]
+        if r['steps'] >= 5000:
+            errors.append(f'{n}: sw_bw did not return (out.json)')
+            continue
+        w = SWBW_W[sw]
+        row = [(sum(w[i] * m[i][j] for i in range(3)) + 128) >> 8 for j in range(3)]
+        got = list(struct.unpack('<9h', bytes.fromhex(r['mem'][0])))
+        if got != row * 3:
+            errors.append(f'{n}: the matrix became {got}, not {row} in every row')
+        if abs(sum(row) - 256) > 2:
+            errors.append(f'{n}: a row sums to {sum(row)}, not about 256 (grays would change brightness)')
+        if any(r['regs'][k] != v[2:] for k, v in keep.items()):
+            errors.append(f"{n}: d2 / d3 / a2 / a3 not kept ({r['regs']})")
+    return SWBW, errors
+
+
+# Black and white: Halation glows grey. COLOR 1 set to B&W on the row, then rz_effx (the code block's RZ_EFF) on
+# COLOR 1's slot gives radius 0 | 4 (bit 10 of hl_sel's strength word) and 0 after the row is back to Off. What that bit
+# does to the glow: HALATIONTWO.
+HLBW = 'channel-swap-bw-halation-grey'
+
+
+def run_hlbw(emu, build, out, card0):
+    sym = elf_symbols(build / 'p.elf')
+    if 'hl_c0' not in sym:
+        return HLBW, ['no grey halation (hl_c0) in this build']
+    call = lambda fn, mask, imm: [['B', 'dd'], ['B+1', f'={fn:#x}-B'], ['B+5', f'{mask:02x}{imm:02x}']]
+    rz = lambda n: {'name': n, 'pc': 'B', 'stop': ['B+7'], 'max': 20000, 'mem': call(sym['rz_effx'], 0xe0, 16),
+                    'regs': {'a0': 'P+32'}}
+    d = out / HLBW
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'bw').mkdir(exist_ok=True)
+    res = run_ncall(emu, build, d / 'bw', card0, f's1 wait wait {OPEN_SWAP} right wait menu wait wait s1 wait wait ncall',
+                    [rz('rz-bw')])
+    if isinstance(res, str):
+        return HLBW, [res]
+    errors = []
+    got = lambda r: int(r['regs']['d0'], 16)
+    if got(res['rz-bw']) != 4:
+        errors.append(f"rz_effx on COLOR 1 at B&W: {got(res['rz-bw'])}, not 4 (radius 0 | black and white)")
+    (d / 'off').mkdir(exist_ok=True)
+    res = run_ncall(emu, build, d / 'off', card0, 's1 wait wait ncall', [rz('rz-off')])
+    if isinstance(res, str):
+        return HLBW, errors + [res]
+    if got(res['rz-off']) != 0:
+        errors.append(f"rz_effx on COLOR 1 with the row Off: {got(res['rz-off'])}, not 0")
+    return HLBW, errors
 
 
 # Tests that call our code directly through run_ncall: name -> runner(emu, build, out, card0).
-DIRECT = {WB: run_wb, HL: run_hl, CROPEL: run_cropel, LIVE: run_livelook, CROPSAVE: run_cropsave, HLYIELD: run_hlyield,
-          PBFILM: run_pbfilm, HLRZPICS: run_hlrzpics, FDDRIVE: run_fddrive}
+# The look in the photo (research/NOTES.md "The look in the photo"): the JPEG XMP writer's packet (2301 B at XMP_PACKET) gets the
+# settings as `cad:` fields after the Rating, from the code block's formatter. om-emu runs neither the packet builder nor the
+# writer's copy (a ROM helper is missing), so both tests put a stock-shaped packet in the buffer and run our code natively.
+XMPFMT = 'look-in-photo-formatter-matches-the-contract'
+XMPHOOK = 'look-in-photo-hook-writes-the-look'
+XMP_PACKET, XMP_LEN = 0x62a982e6, 2301
+XMP_RET, XMP_RET_BACK = 0x60455d39, 0x60455d3e     # the writer's hook site (after its packet copy) and the instruction after it
+XMP_ENTRY = 0x60455cfa                             # the writer's entry (a0 = the photo-info block, a1 = the output)
+XMP_END = b'<?xpacket end="w"?>'
+XMP_TAIL = b'/>\n </rdf:RDF>\n</x:xmpmeta>\n'
+SEC_READY_ADDR = 0xa32de58c
 
 
-def newest_looks():
-    def key(d):
-        n, _, pre = d.name.lstrip('v').partition('-')
-        return [int(x) for x in n.split('.')], pre == '', pre
-    rel = max((d for d in (REPO / 'releases').iterdir() if d.name.startswith('v') and (d / 'LOOKS.BIN').exists()), key=key)
-    return rel / 'LOOKS.BIN'
+def xmp_stock(fields=b'', rating=b'0'):
+    """A packet as the camera builds it: Rating, (our fields,) the tail, blanks, the end marker; 2301 bytes."""
+    head = (b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>\n<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+            b' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n  <rdf:Description rdf:about=""\n'
+            b'   xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="' + rating + b'"')
+    body = head + fields + XMP_TAIL
+    return body + b' ' * (XMP_LEN - len(body) - len(XMP_END)) + XMP_END
+
+
+def xmp_fields(pkt):
+    """(text between the Rating's closing quote and '/>', {name: value} of the cad: attributes)."""
+    i = pkt.index(b'xmp:Rating="') + 14
+    j = pkt.index(b'/>', i)
+    text = pkt[i:j].decode('latin1')
+    return text, dict(re.findall(r' cad:(\w+)="([^"]*)"', text))
+
+
+def xmp_intact(pkt):
+    """What every result must hold: 2301 bytes, no NUL, the end marker last, the tail and the Rating's digit still there."""
+    return len(pkt) == XMP_LEN and b'\0' not in pkt and pkt.endswith(XMP_END) and XMP_TAIL in pkt and b'xmp:Rating="' in pkt
+
+
+def run_xmpfmt(emu, build, out, card0):
+    """The code block's field writer (xb_xfmt) on the contract's golden records (docs/xmp-golden.json): the text after the Rating is
+    byte for byte the golden text, the rest of the packet is as it was; no record, an unbuilt packet or an unknown text after the
+    Rating leave the packet alone and return 0."""
+    d = out / XMPFMT
+    d.mkdir(parents=True, exist_ok=True)
+    sym, xb = elf_symbols(build / 'p.elf'), elf_symbols(build / 'xb10000000.elf')
+    fn = f"W(P+{sym['XPTR']})+{xb['xb_xfmt'] - 0x10000000:#x}"
+    PKT, REC, NAME = 'B+0x1000', 'B+0x3000', 'B+0x3100'
+    golden = json.loads((REPO / 'docs/xmp-golden.json').read_text())['cases']
+    def case(name, pkt, rec, film, nm):
+        mem = [['B', 'dd'], ['B+1', f'=({fn})-B'], ['B+5', 'f02c'], ['B+7', 'cbcb'], [PKT, pkt.hex()]]
+        if rec is not None:
+            mem.append([REC, rec.hex()])
+        if nm is not None:
+            mem.append([NAME, nm.hex()])
+        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 200000, 'mem': mem,
+                'regs': {'a0': PKT, 'a1': REC if rec is not None else '0', 'd0': str(film), 'd1': NAME if nm is not None else '0'},
+                'read': [[PKT, XMP_LEN]]}
+    stock = xmp_stock()
+    cases, want = [], {}
+    for i, c in enumerate(golden):
+        n = f"golden{i}-{c['name'] or 'own-settings'}"
+        cases.append(case(n, stock, bytes.fromhex(c['record']), c['film'], c['name'].encode('latin1')[:15] + b'\0' if c['name'] else None))
+        want[n] = (1, c['text'])
+    cases.append(case('no-record', stock, None, 0, None)); want['no-record'] = (0, None)
+    cases.append(case('unbuilt-packet', bytes(XMP_LEN), bytes.fromhex(golden[0]['record']), 1, None)); want['unbuilt-packet'] = (0, None)
+    odd = bytearray(stock); odd[stock.index(b'xmp:Rating="') + 14] = 0x58
+    cases.append(case('unknown-text-after-the-rating', bytes(odd), bytes.fromhex(golden[0]['record']), 1, None)); want['unknown-text-after-the-rating'] = (0, None)
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', cases)
+    if isinstance(res, str):
+        return XMPFMT, [res]
+    errors = []
+    for o in cases:
+        r, (d0, text) = res[o['name']], want[o['name']]
+        if r['steps'] >= 200000:
+            errors.append(f"{o['name']}: xb_xfmt did not return (out.json)")
+            continue
+        got = bytes.fromhex(r['mem'][0])
+        if int(r['regs']['d0'], 16) != d0:
+            errors.append(f"{o['name']}: returned {int(r['regs']['d0'], 16)}, not {d0}")
+        if text is None:
+            if got != bytes.fromhex(o['mem'][4][1]):
+                errors.append(f"{o['name']}: the packet changed")
+            continue
+        if not xmp_intact(got):
+            errors.append(f"{o['name']}: the packet is not whole (length, end marker, tail or Rating lost)")
+            continue
+        have = xmp_fields(got)[0]
+        if have != text:
+            k = next((i for i, (x, y) in enumerate(zip(have, text)) if x != y), min(len(have), len(text)))
+            errors.append(f"{o['name']}: text after the Rating differs from the golden text at {k}: {have[max(0, k - 25):k + 25]!r}, not {text[max(0, k - 25):k + 25]!r}")
+        i = got.index(b'xmp:Rating="') + 14
+        if got[:i] != stock[:i]:
+            errors.append(f"{o['name']}: bytes before the fields changed")
+    return XMPFMT, errors
+
+
+def run_xmphook(emu, build, out, card0):
+    """The hook in the JPEG XMP writer after its packet copy (0x60455d39), run as the camera's own code: the copy at d2 (a stock-shaped
+    packet) gets the look, the camera's own packet (XMP_PACKET) is left alone. A film on COLOR 1 gives Film, its name and the record's
+    fields; own settings give Film 0 and no name; an awkward name is made safe; the film WB comes from the half-press record (ex_rec)
+    when it holds this COLOR. a0 = d2 + 2301 as the writer returns it, d2, d3, a2, a3 and sp come back; with section 6 not ready (the
+    gate) nothing changes. v2 (Version 2, Body OM-3): COLOR 1's curves slot now (live[0]) gives the curves' 5 points (its spare
+    value 1 not read), the colour mix, the Channel Swap (a black and white one with its filter) and the grain byte's strength and
+    size (or the level's, with none given; 0 and Medium when the record's Grain level is 0, as in the cases before them)."""
+    d = out / XMPHOOK
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    DST = 'B+0x2000'
+    keep = {'d2': DST, 'd3': '0x44444444', 'a2': '0x55555555', 'a3': '0x66666666'}
+    name_at = lambda r: f'W(P+{sym["LPTR"] if "LPTR" in sym else 708})+1312+{16 * r}'
+    word = lambda v: (v & 0xffffffff).to_bytes(4, 'little').hex()
+    stock = xmp_stock()
+    live0 = sym['cv_ram'] + 16                 # rgbcurves.inc: live[k] at cv_ram + CV_LV (16) + 26 k; 18 curve values, 6 mix, flags, G
+    # v2 slots: curves R, G, B (6 values each; value 1 spare), mix, flags (bit 7 set, bits 3..5 the swap 0..5 or 6 B&W), grain byte G
+    SLOT_A = bytes(v & 255 for v in [1, 4, 2, 3, -1, -7, 0, 0, 0, 0, 0, 5, -3, 0, 1, 1, 1, 1, 1, -2, 3, -4, 5, -6]) + bytes([0x80 | 4 << 3, 0x80 | 2 << 3 | 4])
+    SLOT_B = bytes([0, 3] + [0] * 22) + bytes([0x80 | 6 << 3, 0])
+    SLOT_C = bytes([0, 7 | 3 << 4]) + SLOT_B[2:]
+    def case(name, lidx, nm, rk=-1, wb=None, gate=True, slot=bytes(26), lvl=None):
+        mem = [] if lvl is None else [['P+85', f'{lvl:02x}']]     # COLOR 1's grain level: its slot entry (P + 32) + 24 + 29 (pf_bt: record +51)
+        mem += [[f'{XMP_PACKET:#x}', stock.hex()], [DST, stock.hex()], [f'P+{sym["LIDX"]}', f'{lidx:02x}'], [f"{sym['ex_rk']:#x}", word(rk)],
+               [f'{live0:#x}', slot.hex()]]
+        if nm is not None:
+            mem.append([name_at(2), nm.hex() + '00' * (16 - len(nm))])
+        if wb is not None:
+            mem.append([f"{sym['ex_rec'] + 59:#x}", bytes(wb).hex()])
+        if not gate:
+            mem.append([f'{SEC_READY_ADDR:#x}', '1f000000'])
+        return {'name': name, 'pc': f'{XMP_RET:#x}', 'stop': [f'{XMP_RET_BACK:#x}'], 'max': 400000, 'mem': mem,
+                'regs': {'a0': '0x11111111', **keep}, 'read': [[DST, XMP_LEN], [f'{XMP_PACKET:#x}', XMP_LEN]]}
+    cases = [case('film', 3, b'Portra 400'), case('own-settings', 0, None), case('awkward-name', 3, b"A&B<\"x'\xe9"),
+             case('film-wb-from-the-half-press-record', 0, None, rk=0, wb=[0xfc, 0xfe, 0x01, 0x01]),
+             case('film-wb-from-the-slot-when-no-record', 0, None, rk=-1, wb=[0xfc, 0xfe, 0x01, 0x01]),
+             case('curves-mix-swap-grain', 3, b'Portra 400', slot=SLOT_A, lvl=2), case('black-and-white-red', 0, None, slot=SLOT_B, lvl=3),
+             case('black-and-white-blue-1', 0, None, slot=SLOT_C, lvl=3),
+             case('gate-closed', 3, b'Portra 400', gate=False)]      # last: the gate stays closed in this boot
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', cases)
+    if isinstance(res, str):
+        return XMPHOOK, [res]
+    out_j = json.loads((d / 'out.json').read_text())
+    sp, b = out_j['SP'], int(out_j['B'], 16)
+    errors = []
+    for o in cases:
+        n, r = o['name'], res[o['name']]
+        if r['steps'] >= o['max']:
+            errors.append(f'{n}: the hook did not come back (out.json)')
+            continue
+        pkt, master = bytes.fromhex(r['mem'][0]), bytes.fromhex(r['mem'][1])
+        if r['regs']['sp'] != sp:
+            errors.append(f"{n}: sp {r['regs']['sp']}, not {sp}")
+        if int(r['regs']['a0'], 16) != b + 0x2000 + XMP_LEN:
+            errors.append(f"{n}: a0 {r['regs']['a0']}, not d2 + 2301")
+        for k, v in keep.items():
+            want_v = b + 0x2000 if k == 'd2' else int(v, 16)
+            if int(r['regs'][k], 16) != want_v:
+                errors.append(f"{n}: {k} {r['regs'][k]}, not {want_v:#x}")
+        if master != stock:
+            errors.append(f"{n}: the camera's own packet changed (only the JPEG's copy may)")
+        if n == 'gate-closed':
+            if pkt != stock:
+                errors.append(f'{n}: the copy changed with section 6 not ready')
+            continue
+        if not xmp_intact(pkt):
+            errors.append(f'{n}: the packet is not whole')
+            continue
+        text, f = xmp_fields(pkt)
+        flat = {'RgbR': '0,0,0,0,0', 'RgbG': '0,0,0,0,0', 'RgbB': '0,0,0,0,0', 'Mix': '0,0,0,0,0,0', 'ChannelSwap': '0'}
+        want = {'film': {'Version': '2', 'Body': 'OM-3', 'Film': '3', 'Look': 'Portra 400', **flat, 'Grain': '0', 'GrainStrength': '0', 'GrainSize': '2'},
+                'own-settings': {'Film': '0', 'Version': '2', 'Body': 'OM-3', **flat},
+                'awkward-name': {'Film': '3', 'Look': 'A_B__x__'},
+                'film-wb-from-the-half-press-record': {'Film': '0', 'FilmWbMode': '12', 'FilmWbKelvin': '5400'},
+                'film-wb-from-the-slot-when-no-record': {'Film': '0', 'FilmWbMode': '0'},
+                'curves-mix-swap-grain': {'Film': '3', 'RgbR': '1,2,3,-1,-7', 'RgbG': '0,0,0,0,5', 'RgbB': '-3,1,1,1,1', 'Mix': '1,-2,3,-4,5,-6',
+                                          'ChannelSwap': '4', 'Grain': '2', 'GrainStrength': '4', 'GrainSize': '3'},
+                'black-and-white-red': {'Film': '0', 'RgbR': '0,0,0,0,0', 'ChannelSwap': '9', 'Grain': '3', 'GrainStrength': '5', 'GrainSize': '2'},
+                'black-and-white-blue-1': {'Film': '0', 'ChannelSwap': '61'}}[n]
+        for k, v in want.items():
+            if f.get(k) != v:
+                errors.append(f'{n}: cad:{k} is {f.get(k)!r}, not {v!r}')
+        if 'xmlns:cad="https://caduceus.om-recipes.com/ns/1/"' not in text:
+            errors.append(f'{n}: the namespace is missing')
+        if n not in ('film', 'awkward-name', 'curves-mix-swap-grain') and 'Look' in f:
+            errors.append(f'{n}: a name with no film')
+        if n == 'film-wb-from-the-slot-when-no-record' and 'FilmWbKelvin' in f:
+            errors.append(f'{n}: a Kelvin without Custom WB')
+    return XMPHOOK, errors
+
+
+HVVIEW = 'bar-gradients-follow-the-viewfinder'
+DISP_DEVS = 0xa32da62c             # the displays the GUI draws for: 1 rear screen, 2 viewfinder
+
+
+def run_hvview(emu, build, out, card0):
+    """hsl-swatches: the gradients' positions (hvbars.s hv_view, run as the camera's own code) follow the display drawn. The
+    viewfinder's picture sits 50 px left of the rear screen's, so its rectangles and gradient ends do too; not at Styles
+    1 / 2 (hv_style 1), where the rear screen's fit (camera, 2026-12-15)."""
+    d = out / HVVIEW
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    xy, grad, view = sym.get('hv_xy'), sym.get('hv_grad'), sym.get('hv_view')
+    if view is None:
+        return HVVIEW, ['no hv_view: the gradients have one position for both displays']
+    style = sym.get('hv_style')
+    if style is None:
+        return HVVIEW, ['no hv_style: viewfinder Styles 1 / 2 get the Style 3 positions']
+    def case(name, disp, sty):
+        mem = [[f'{style:#x}', f'{sty:02x}000000'], ['B', 'dd'], ['B+1', f'=({view:#x})-B'], ['B+5', '0000'], ['B+7', 'cbcb'], [f'{DISP_DEVS:#x}', f'{disp:02x}000000']]
+        return {'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 1000, 'mem': mem, 'regs': {'d3': '0', 'a2': '0'},
+                'read': [[f'{xy:#x}', 96], [f'{grad:#x}', 96]]}
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', [case('rear', 1, 0), case('viewfinder', 2, 2), case('style 1 / 2', 2, 1)])
+    if isinstance(res, str):
+        return HVVIEW, [res]
+    errors = []
+    for name, past in (('rear', 0), ('viewfinder', 48), ('style 1 / 2', 0)):
+        got = int(res[name]['regs']['d3'], 16), int(res[name]['regs']['a2'], 16)
+        if got != (xy + past, grad + past):
+            errors.append(f"{name}: tables {got[0]:#x} / {got[1]:#x}, not {xy + past:#x} / {grad + past:#x}")
+    q = struct.unpack('<48h', bytes.fromhex(res['rear']['mem'][0]))
+    g = struct.unpack('<24f', bytes.fromhex(res['rear']['mem'][1]))
+    if [x - 200 if i % 2 == 0 else x for i, x in enumerate(q[:24])] != list(q[24:]):     # quarter pixels
+        errors.append(f'the viewfinder rectangles are not the rear ones 50 px left: {q}')
+    if [x - 50 if i % 2 == 0 else x for i, x in enumerate(g[:12])] != list(g[12:]):
+        errors.append(f'the viewfinder gradient ends are not the rear ones 50 px left: {g}')
+    return HVVIEW, errors
+
+
+# Subject frames in the crop modes (cr_sf, .hook_crf): the camera's own frame hand-over (0x6104274d, a CPU 3 task: om-emu
+# has no live view, so it is called here) with one detected subject in the detection's memory. The detection labels its
+# frames 4:3 at a ratio it does not know (5 / 6 / 7); before, the hand-over then gave no frame, as the label was not Image
+# Aspect's value. Now 5:4 gives 4:3's frame and XPan / 21:9 give 16:9's, at the same place; a label of another ratio than
+# the camera's own one set still gives none. Each case: Image Aspect, the detection's w : h pair, whose frame (None: none).
+SUBJ = 'crop-subject-frames-drawn'
+SUBJ_43, SUBJ_169, SUBJ_32 = (4, 3), (16, 9), (3, 2)
+SUBJ_CASES = [('4:3', 1, SUBJ_43, '4:3'), ('3:2', 2, SUBJ_32, '3:2'), ('16:9', 3, SUBJ_169, '16:9'),
+              ('5:4', 5, SUBJ_43, '4:3'), ('XPan', 6, SUBJ_43, '16:9'), ('21:9', 7, SUBJ_43, '16:9'),
+              ('XPan just set, frames of 16:9', 6, SUBJ_169, '16:9'),
+              ('16:9, frames of 4:3', 3, SUBJ_43, None), ('4:3, frames of 16:9', 1, SUBJ_169, None),
+              ('XPan, frames of 3:2', 6, SUBJ_32, None)]
+SUBJ_SCREENS = {'rear': '01', 'viewfinder': '02'}    # the hand-over's screen byte (+0x31ec)
+SUBJ_FN, SUBJ_RET = 0x6104274d, 0x610427e1
+SUBJ_FACE = (200, 220, 64, 48)                       # centre x, y, w, h in the detection's 640 x 480 picture
+# crop built-in 3 (cr_sfr, .hook_csf): the frames are cut to the crop's strip, not the base ratio's area (camera cb2: at
+# XPan / 21:9 they ran over the bands). A face near the top left corner, past the strips' edges: its frame at 16:9 /
+# 4:3, and at the crops the same frame cut at the strip's edge. The strips: the base row's clip (stock, {x0, y0, x1, y1}
+# at +16 of the screen's rows, 0x612db1e4 rear, 0x612db274 viewfinder) narrowed, centred, to the crop's share of it.
+SUBJ_EDGE = (42, 110, 64, 48)
+SUBJ_EDGE_CASES = [('4:3', 1), ('16:9', 3), ('5:4', 5), ('XPan', 6), ('21:9', 7)]
+SUBJ_CLIP = {'rear': {'16:9': (47, 553), '4:3': (50, 850)}, 'viewfinder': {'16:9': (30, 317), '4:3': (26, 486)}}
+SUBJ_SHARE = {'5:4': ('4:3', Fraction(15, 16)), 'XPan': ('16:9', Fraction(24, 65) / Fraction(9, 16)),
+              '21:9': ('16:9', Fraction(3, 7) / Fraction(9, 16))}
+
+
+def subj_strip(scr, crop):
+    """The crop's strip (low, high edge) on a screen: x for 5:4, y for XPan / 21:9."""
+    base, share = SUBJ_SHARE[crop]
+    lo, hi = SUBJ_CLIP[scr][base]
+    new = int((hi - lo) * share)
+    lo += (hi - lo - new) // 2
+    return lo, lo + new
+
+
+def run_subj(emu, build, out, card0):
+    """The subject frame's count and place per SUBJ_CASES, on the rear screen and in the viewfinder."""
+    d = out / SUBJ
+    d.mkdir(parents=True, exist_ok=True)
+    spec = []
+    for scr, byte in SUBJ_SCREENS.items():
+        cases = [(name, ratio, wh, SUBJ_FACE) for name, ratio, wh, _ in SUBJ_CASES]
+        cases += [(f'edge {name}', ratio, SUBJ_43 if ratio != 3 else SUBJ_169, SUBJ_EDGE) for name, ratio in SUBJ_EDGE_CASES]
+        for name, ratio, (w, h), face in cases:
+            spec.append({'name': f'{scr} {name}', 'pc': str(SUBJ_FN), 'stop': [str(SUBJ_RET)], 'max': 20000,
+                         'mem': [['0xa33ac4d8', '01'], ['0xa33a4a01', f'{w:02x}{h:02x}'], ['0xa33a80a3', '01'],
+                                 ['0xa33a80bc', '0000'], ['0xa33ac4f4', '00'], ['0xa33ac4ce', '01'],
+                                 ['0xa33ac395', '01'], ['0xa33ac3ae', '00'], ['0xa33ac3c8', '00'],
+                                 ['0xa33ac396', '00' * 16 + struct.pack('<4H', *face).hex()],
+                                 ['B+0x1000', '00' * 0x80], ['B+0x41ec', byte + f'{ratio:02x}' + '0000']],
+                         'regs': {'a0': 'B+0x100', 'a1': 'B+0x1000'}, 'read': [['B+0x106c', 2], ['B+0x1000', 8]]})
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return SUBJ, [res]
+    errors, got = [], {}
+    for n, r in res.items():
+        if r['steps'] >= 20000:
+            return SUBJ, [f'{n}: the hand-over did not return (out.json)']
+        got[n] = (int.from_bytes(bytes.fromhex(r['mem'][0]), 'little'), struct.unpack('<4h', bytes.fromhex(r['mem'][1])))
+    for scr in SUBJ_SCREENS:
+        if len({got[f'{scr} {n}'][1] for n in ('4:3', '3:2', '16:9')}) < 2:
+            errors.append(f'{scr}: the same place at 4:3, 3:2 and 16:9: the test shows nothing (out.json)')
+        for name, _, _, want in SUBJ_CASES:
+            n, place = got[f'{scr} {name}']
+            if n != (want is not None):
+                errors.append(f'{scr} {name}: {n} frames, want {int(want is not None)}')
+            elif want and place != got[f'{scr} {want}'][1]:
+                errors.append(f"{scr} {name}: frame at {place}, want {want}'s {got[f'{scr} {want}'][1]}")
+        e169, e43 = got[f'{scr} edge 16:9'][1], got[f'{scr} edge 4:3'][1]
+        if e169[1] >= subj_strip(scr, 'XPan')[0] or e43[0] >= subj_strip(scr, '5:4')[0]:
+            errors.append(f'{scr}: the edge face is inside the strips at 16:9 {e169} / 4:3 {e43}: the test shows nothing')
+        for crop in SUBJ_SHARE:
+            n, (x, y, w, h) = got[f'{scr} edge {crop}']
+            lo, hi = subj_strip(scr, crop)
+            if crop == '5:4':
+                want = (lo, e43[1], e43[0] + e43[2] - lo, e43[3])
+            else:
+                want = (e169[0], lo, e169[2], e169[1] + e169[3] - lo)
+            if n != 1 or (x, y, w, h) != want:
+                errors.append(f'{scr} edge {crop}: {n} frames at {(x, y, w, h)}, want 1 at {want} (cut at the strip {lo}..{hi})')
+    return SUBJ, errors
+
+
+# Crop built-in 5, cb8 (camera cb7: at XPan the green AF box sat at 8/9 of the target's distance from the centre, both
+# ways): the screen-row picker of the boxes' frame -> screen tables (0x60046a03, d0 = the ratio -> d0 = the row) gives
+# XPan / 21:9 16:9's row (1), as the camera gives 17:9 its own (5); 5:4 keeps 4:3's (0), and the camera's ratios
+# theirs. Called directly (its callers draw on a live view om-emu does not have).
+BOXROW = 'crop-box-row-as-the-base'
+BOXROW_FN, BOXROW_RET = 0x60046a03, 0x60046a32          # the picker, its retf
+BOXROW_CASES = {1: 0, 3: 1, 2: 2, 4: 3, 9: 4, 10: 5, 5: 0, 6: 1, 7: 1, 8: 0}
+
+
+def run_boxrow(emu, build, out, card0):
+    d = out / BOXROW
+    d.mkdir(parents=True, exist_ok=True)
+    spec = [{'name': str(r), 'pc': str(BOXROW_FN), 'stop': [str(BOXROW_RET)], 'max': 200, 'regs': {'d0': r}}
+            for r in BOXROW_CASES]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return BOXROW, [res]
+    errors = []
+    for r, want in BOXROW_CASES.items():
+        o = res[str(r)]
+        if o['steps'] >= 200:
+            errors.append(f'ratio {r}: the picker did not return (out.json)')
+        elif int(o['regs']['d0'], 16) != want:
+            errors.append(f"ratio {r}: row {int(o['regs']['d0'], 16)}, want {want}")
+    return BOXROW, errors
+
+
+# Crop built-in 6 (#204; owner: RAW Data Edit offers the crops, "yes"): the edit menus' aspect settings 510 / 511 take
+# 269's value list (1, 3, 2, 4, 9, 5, 6, 7) and their two picture lists gain 5:4 / XPan / 21:9, the 82 x 62 list with
+# our labels CR_IC2 + 0..2 (mkicons crop_raw_edit_streams, cr_ent 9..11), the 100 x 76 one with the strip's CR_IC0 +
+# 0..2. om-emu has no RAW photo to edit, so this checks the tables and that the picture lookup answers the labels.
+RAWEDIT = 'crop-raw-edit-offers-the-crops'
+RAWEDIT_VR = (0x6061c50c, 0x6061c520)                    # validator records of 510, 511: +4 the list, +12 the count
+RAWEDIT_PR = (0x61646760, 0x61646808, 0x61647618, 0x616476c0)   # {0x12, sid, list, count}: 82 x 62 twice, 100 x 76 twice
+
+
+def run_rawedit(emu, build, out, card0):
+    d = out / RAWEDIT
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    pics = mkicons.crop_raw_edit_streams()
+    reads = [[f'{a:#x}', 16] for a in RAWEDIT_VR] + [[f'W({a + 4:#x})', 8] for a in RAWEDIT_VR]
+    reads += [[f'{a:#x}', 16] for a in RAWEDIT_PR] + [[f'W({a + 8:#x})', 64] for a in RAWEDIT_PR]
+    spec = [{'name': 'tables', 'pc': 'B', 'stop': ['B+1'], 'max': 10, 'mem': [['B', 'cb']], 'read': reads}]
+    for k in range(3):
+        ent = sym['cr_ent'] + 4 * (9 + k)
+        spec.append({'name': f'pic-{k}', 'pc': 'B', 'stop': ['B+7'], 'max': 2000,
+                     'mem': [['B', 'dd'], ['B+1', f"={sym['ar_ic']:#x}-B"], ['B+5', '0000']],     # call ar_ic,[],0
+                     'regs': {'d0': hex(sym['CR_IC2'] + k)},
+                     'read': [[f'W({ent:#x})', 24], [f'W(W({ent:#x})+16)', len(pics[k][2])]]})
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return RAWEDIT, [res]
+    errors = []
+    mem = [bytes.fromhex(x) for x in res['tables']['mem']]
+    for i, (a, sid) in enumerate(zip(RAWEDIT_VR, (510, 511))):
+        rec, lst = mem[i], mem[2 + i]
+        sd, cnt = struct.unpack_from('<H', rec)[0], struct.unpack_from('<H', rec, 12)[0]
+        if (sd, cnt, lst) != (sid, 8, bytes([1, 3, 2, 4, 9, 5, 6, 7])):
+            errors.append(f'setting {sid}: validator {sd}, {cnt} values {lst.hex()}, not 8 values 0103020409050607')
+    for i, a in enumerate(RAWEDIT_PR):
+        rec, lst = mem[4 + i], mem[8 + i]
+        kind, sid, _, cnt = struct.unpack_from('<4I', rec)
+        ents = [struct.unpack_from('<II', lst, 8 * j) for j in range(8)]
+        base = sym['CR_IC2'] if i < 2 else sym['CR_IC0']
+        if (kind, sid, cnt) != (0x12, 510 + i % 2, 8) or [e[0] for e in ents] != [1, 3, 2, 9, 4, 5, 6, 7] \
+                or [e[1] for e in ents[5:]] != [base, base + 1, base + 2]:
+            errors.append(f'picture record {a:#x}: {kind:#x} {sid} {cnt} {ents}')
+    for k in range(3):
+        r = res[f'pic-{k}']
+        w, h, st = pics[k]
+        if r['steps'] >= 2000:
+            errors.append(f'pic-{k}: the picture lookup did not return (out.json)')
+            continue
+        if int(r['regs']['a0'], 16) != sym['cr_ent'] + 4 * (9 + k):
+            errors.append(f"pic-{k}: the lookup gave {r['regs']['a0']}, not cr_ent entry {9 + k}")
+        desc = bytes.fromhex(r['mem'][0])
+        fmt, dw, dh = struct.unpack_from('<3H', desc)
+        size = struct.unpack_from('<I', desc, 12)[0]
+        if (fmt, dw, dh, size) != (14, w, h, len(st)):
+            errors.append(f'pic-{k}: descriptor {fmt} {dw} x {dh}, {size} B, not 14 {w} x {h}, {len(st)} B')
+        elif r['mem'][1] != st.hex():
+            errors.append(f"pic-{k}: the picture's bytes differ from mkicons' (out.json)")
+    return RAWEDIT, errors
+
+
+# Crop built-in 6 (#204; owner: a tag apps can read, "Do it"): with Image Aspect 5:4 / XPan / 21:9 the JPEG's XMP says
+# which crop it is, cad:Crop="5:4" / "XPan" / "21:9", after the look fields or, with none, after the namespace
+# (crop.s cr_xmp, called from s_xmp after the code block). Direct calls on stock-shaped packets, and one run of the
+# writer's hook (XPan, own settings: the look fields, then the crop). A stock ratio, a packet we don't know or too
+# little padding leave the packet as it was.
+CROPXMP = 'crop-tag-in-the-photo'
+CROPXMP_A1 = 0x629209c2                                   # CR_A1: Image Aspect
+CROPXMP_NS = ' xmlns:cad="https://caduceus.om-recipes.com/ns/1/"'
+
+
+def run_cropxmp(emu, build, out, card0):
+    d = out / CROPXMP
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    PKT = 'B+0x1000'
+    look = (CROPXMP_NS + ' cad:Version="2" cad:Body="OM-3" cad:Film="3"').encode()
+    def tight(n):                                                     # look fields leaving n blanks of padding
+        base = xmp_stock(look)
+        pad = base.index(XMP_END) - (base.index(XMP_TAIL) + len(XMP_TAIL))
+        return xmp_stock(look + b' cad:Pad="' + b'x' * (pad - n - 11) + b'"')
+    # (name, the photo-info block's AspectRatio bytes (None: no block), Image Aspect, packet, expected text): the crop
+    # is the photo's own (cb10: a RAW shot at XPan, developed to 21:9, was tagged XPan), never Image Aspect's
+    cases = [('no-look-xpan', '0606', 3, xmp_stock(), CROPXMP_NS + ' cad:Crop="XPan"'),
+             ('no-look-5-4', '0505', 3, xmp_stock(), CROPXMP_NS + ' cad:Crop="5:4"'),
+             ('look-21-9', '0707', 3, xmp_stock(look), look.decode() + ' cad:Crop="21:9"'),
+             ('look-xpan-just-room', '0606', 3, tight(16), None),
+             ('developed-21-9-set-to-xpan', '0707', 6, xmp_stock(), CROPXMP_NS + ' cad:Crop="21:9"'),
+             ('developed-16-9-set-to-xpan', '0303', 6, xmp_stock(look), ''),
+             ('stock-4-3', '0101', 1, xmp_stock(), ''),
+             ('bytes-differ', '0607', 6, xmp_stock(), ''),
+             ('no-photo-info', None, 6, xmp_stock(), ''),
+             ('padding-short', '0606', 6, tight(15), ''),
+             ('unbuilt-packet', '0606', 6, bytes(XMP_LEN), '')]
+    INFO = 'B+0x3000'
+    XSP = f"{sym['cr_xsp']:#x}" if 'cr_xsp' in sym else 'B+0x2ff0'     # (a build before cb10: a spare word)
+    spec = []
+    for n, ar, a1, pkt, _ in cases:
+        spec.append({'name': n, 'pc': 'B', 'stop': ['B+7'], 'max': 200000,
+                     'mem': [['B', 'dd'], ['B+1', f"={sym['cr_xmp']:#x}-B"], ['B+5', 'f01c'], [PKT, pkt.hex()],
+                             [f'{CROPXMP_A1:#x}', f'{a1:02x}'],
+                             [XSP, '00000000' if ar is None else f'={INFO}'],
+                             *([[f'{INFO}+0x1dc6', ar]] if ar else [])],
+                     'regs': {'d2': PKT, 'd3': '0x44444444', 'a2': '0x55555555', 'a3': '0x66666666'},
+                     'read': [[PKT, XMP_LEN]]})
+    DST = 'B+0x2000'                                                  # the writer's entry as its callers call it
+    live0 = sym['cv_ram'] + 16                                        # (a0 = the photo-info block, a1 = the output):
+    spec.append({'name': 'writer-entry-keeps-the-photo-info', 'pc': f'{XMP_ENTRY:#x}',  # cr_xsv keeps a0, then
+                 'stop': [f'{XMP_ENTRY + 5:#x}'], 'max': 1000,                       # the stock's own first two
+                 'mem': [[DST, '0000'], [f'{INFO}+0x1dc6', '0707'], [XSP, '00000000']],  # (om-emu does not step its
+                 'regs': {'a0': INFO, 'a1': DST, 'd2': '0x22222222'},              # ROM copy: the rest is the hook
+                 'read': [[XSP, 4], [DST, 1]]})                                    # site's run, which follows)
+    spec.append({'name': 'writer-developed-21-9-set-to-xpan', 'pc': f'{XMP_RET:#x}', 'stop': [f'{XMP_RET_BACK:#x}'],
+                 'max': 400000,
+                 'mem': [[f'{XMP_PACKET:#x}', xmp_stock().hex()], [DST, xmp_stock().hex()], [f'P+{sym["LIDX"]}', '00'],
+                         [f"{sym['ex_rk']:#x}", 'ffffffff'], [f'{live0:#x}', bytes(26).hex()], [f'{CROPXMP_A1:#x}', '06']],
+                 'regs': {'a0': '0x11111111', 'd2': DST, 'd3': '0x44444444', 'a2': '0x55555555', 'a3': '0x66666666'},
+                 'read': [[DST, XMP_LEN], [f'{XMP_PACKET:#x}', XMP_LEN]]})
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return CROPXMP, [res]
+    b = int(json.loads((d / 'out.json').read_text())['B'], 16)
+    errors = []
+    for n, _, _, pkt, text in cases:
+        r = res[n]
+        if r['steps'] >= 200000:
+            errors.append(f'{n}: cr_xmp did not return (out.json)')
+            continue
+        for k, v in (('d2', b + 0x1000), ('d3', 0x44444444), ('a2', 0x55555555), ('a3', 0x66666666)):
+            if int(r['regs'][k], 16) != v:
+                errors.append(f"{n}: {k} {r['regs'][k]}, not {v:#x}")
+        got = bytes.fromhex(r['mem'][0])
+        if text == '':
+            if got != pkt:
+                errors.append(f'{n}: the packet changed')
+            continue
+        if not xmp_intact(got):
+            errors.append(f'{n}: the packet is not whole (length, end marker, tail or Rating lost)')
+            continue
+        have = xmp_fields(got)[0]
+        want = text if text is not None else xmp_fields(pkt)[0] + ' cad:Crop="XPan"'
+        if have != want:
+            errors.append(f'{n}: text after the Rating {have[-60:]!r}, not {want[-60:]!r}')
+        i = got.index(b'xmp:Rating="') + 14
+        if got[:i] != pkt[:i]:
+            errors.append(f'{n}: bytes before the fields changed')
+    n = 'writer-entry-keeps-the-photo-info'
+    r = res[n]
+    kept = int.from_bytes(bytes.fromhex(r['mem'][0]), 'little')
+    if r['steps'] >= 1000 or kept != b + 0x3000 or r['mem'][1] != 'ff' or r['regs']['d0'] != 'ff':
+        errors.append(f"{n}: steps {r['steps']}, kept {kept:#x} (not {b + 0x3000:#x}), output {r['mem'][1]}, d0 {r['regs']['d0']}")
+    n = 'writer-developed-21-9-set-to-xpan'
+    r = res[n]
+    if r['steps'] >= 400000:
+        errors.append(f'{n}: the hook did not come back (out.json)')
+    else:
+        got, master = bytes.fromhex(r['mem'][0]), bytes.fromhex(r['mem'][1])
+        text, f = xmp_fields(got)
+        if master != xmp_stock():
+            errors.append(f"{n}: the camera's own packet changed")
+        if not xmp_intact(got) or f.get('Crop') != '21:9' or not text.endswith(' cad:Crop="21:9"') or f.get('Film') != '0' \
+                or text.count('xmlns:cad=') != 1:
+            errors.append(f'{n}: {text[:60]!r} .. {text[-40:]!r}')
+    return CROPXMP, errors
+
+
+# Crop built-in review (crombach, 2026-12-19): with setting 34 on (read at 0x612925c0 into (4,sp)) the AF target
+# step's area key (0x612925b1) gives the camera's ratios their half-size areas (4:3 8, 16:9 10); cr_akq gave a crop
+# its full strip (18 / 16 / 17), so the target could step out of the half-size area. Then a crop took its base's
+# half-size key (5:4 8, XPan / 21:9 10), wider than the target's limits (feffef, 2026-12-21: the target jumped to the far
+# side); now its own: 5:4 20, XPan / 21:9 19, and in SH2 (setting 3265 = 41 / 43) 5:4 21. Called at the hook (0x612926ad)
+# with the frame the function leaves: d2 = its key (0 for a crop: no case), (4,sp) setting 34 (the Digital
+# Tele-converter), (8,sp) Image Aspect, (12,sp) setting 3265; stopped before cr_akq's return.
+AKHALF = 'crop-af-target-half-size-area'
+AKHALF_SITE = 0x612926ad
+AKHALF_CASES = [   # name, setting 34, Image Aspect, setting 3265, the stock's key, the key wanted
+    ('5-4-half', 1, 5, 0, 0, 20), ('xpan-half', 1, 6, 0, 0, 19), ('21-9-half', 1, 7, 0, 0, 19),
+    ('5-4-half-sh2', 1, 5, 41, 0, 20), ('5-4-sh2', 0, 5, 41, 0, 21), ('5-4-procap-sh2', 0, 5, 43, 0, 21),
+    ('xpan-sh2', 0, 6, 41, 0, 16),
+    ('5-4-full', 0, 5, 0, 0, 18), ('xpan-full', 0, 6, 0, 0, 16), ('21-9-full', 0, 7, 0, 0, 17),
+    ('16-9-half-stock', 1, 3, 0, 10, 10), ('4-3-stock', 0, 1, 0, 1, 1), ('4-3-sh2-stock', 0, 1, 41, 2, 2),
+]
+
+
+def run_akhalf(emu, build, out, card0):
+    d = out / AKHALF
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    if 'cr_akq_r' not in sym:
+        return AKHALF, ['not in this build: cr_akq_r']
+    spec = [{'name': n, 'pc': f'{AKHALF_SITE:#x}', 'stop': [f"{sym['cr_akq_r']:#x}"], 'max': 200,
+             'regs': {'d2': str(k), 'sp': 'B+0x300'},
+             'mem': [['B+0x304', s34.to_bytes(4, 'little').hex()], ['B+0x308', ar.to_bytes(4, 'little').hex()],
+                     ['B+0x30c', drv.to_bytes(4, 'little').hex()]]}
+            for n, s34, ar, drv, k, _ in AKHALF_CASES]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return AKHALF, [res]
+    errors = []
+    for n, s34, ar, drv, k, want in AKHALF_CASES:
+        o = res[n]
+        if o['steps'] >= 200:
+            errors.append(f'{n}: cr_akq did not reach its return (out.json)')
+        elif int(o['regs']['d0'], 16) & 0xff != want:
+            errors.append(f"{n} (setting 34 {s34}, Image Aspect {ar}, setting 3265 {drv}): key {int(o['regs']['d0'], 16) & 0xff}, want {want}")
+    return AKHALF, errors
+
+
+
+# crop built-in review (crombach, 2026-12-20, camera): stepping in playback from an XPan photo to a 21:9 one left the
+# XPan label: both have 16:9's label choice, and the choice setter (0x6128abe0) does nothing for the choice the widget
+# holds, so the label was not drawn again. crop.s cr_lbs (the label's call at 0x611509c2): when the photo's crop shape
+# (cr_pbk) differs from the last one set there (cr_lbp), another choice first, then the photo's. Called at the site
+# with no widget (a0 0: the setter returns at once), the setter's entries counted: 2 when the shape changed (the
+# other choice, then the photo's), 1 when not (as the stock). The redraw itself is camera-only (om-emu has no playback
+# screen in these tests).
+LBL = 'crop-playback-label-drawn-again'
+LBL_SITE, LBL_SET = 0x611509c2, 0x6128abe0
+LBL_CASES = [   # name, the label's choice, cr_pbk (the photo's shape), cr_lbp (the last one set), the setter's entries
+    ('XPan then 21:9', 3, 8, 7, 2),
+    ('21:9 then 21:9', 3, 8, 8, 1),
+    ('21:9 then a 16:9 photo', 3, 0, 8, 2),
+    ('16:9 then 16:9', 3, 0, 0, 1),
+    ('4:3 then 5:4', 0, 6, 0, 2),
+]
+
+
+def run_lbl(emu, build, out, card0):
+    d = out / LBL
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    if 'cr_pbk' not in sym:
+        return LBL, ['not in this build: cr_pbk']
+    at = lambda n: f'{sym[n]:#x}'
+    lbp = ['cr_lbp'] if 'cr_lbp' in sym else []     # (a build without the fix: the site is the stock call, counts 1)
+    spec = [{'name': n, 'pc': f'{LBL_SITE:#x}', 'stop': [f'{LBL_SITE + 7:#x}'], 'max': 2000,
+             'regs': {'d0': str(c), 'a0': '0', 'd2': '0x5a5a1234', 'a2': '0', 'sp': 'B+0x300'},
+             'mem': [[at('cr_pbk'), f'{k:02x}']] + [[at(s), f'{last:02x}'] for s in lbp],
+             'count': [f'{LBL_SET:#x}'], 'read': [[at(s), 1] for s in lbp] or [[at('cr_pbk'), 1]],
+             'restore': [[at('cr_pbk'), '00']] + [[at(s), '00'] for s in lbp]}
+            for n, c, k, last, _ in LBL_CASES]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return LBL, [res]
+    errors = []
+    for n, c, k, last, want in LBL_CASES:
+        r = res[n]
+        if r['steps'] >= 2000:
+            errors.append(f'{n}: the label call did not come back (out.json)')
+            continue
+        got = r['count'][0]
+        lbp = bytes.fromhex(r['mem'][0])[0]       # cr_lbp (cr_pbk itself on a build without it)
+        if got != want or lbp != k or int(r['regs']['d2'], 16) != 0x5a5a1234:
+            errors.append(f"{n}: the setter entered {got} times (want {want}), cr_lbp {lbp} (want {k}), "
+                          f"d2 {r['regs']['d2']}")
+    return LBL, errors
+
+# #124 (2026-11-30, camera): switching on at the viewfinder boot-looped when crop code ran at GUI state changes while
+# sections 8..10 were still being copied (the viewfinder's start-up reaches the GUI's first state change sooner). The
+# start-up rule (el_go, fnl_el): nothing before all ten sections are in. cr_sdr (the SD card build's crop set again)
+# runs where the removed cr_el ran (gx_map), so this ports that test to it: om-emu marks every section copied before
+# its GUI starts, so cr_sdr is called directly (as gx_map does) with SECBITS' low half set, XPan set, cr_sdl 1 (started
+# from the card), and the setter calls counted: before all ten sections none, all in two (the base, then XPan). The
+# setter itself is stubbed for the call (`ret [d2,a2],20` at its entry, its bytes put back after): in om-emu's
+# direct call it does not come back (the settings task it hands the value to does not run there).
+SDEARLY = 'crop-sd-set-again-nothing-before-all-sections'
+SDEARLY_SETV = 0x61085d05
+SDEARLY_CASES = [('sections 1..7 in', 0x07f, 0), ('section 10 not copied', 0x1ff, 0), ('all ten in', 0x3ff, 2)]
+
+
+def run_sdearly(emu, build, out, card0):
+    d = out / SDEARLY
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    missing = [n for n in ('cr_sdr', 'cr_sdl', 'cr_sdd') if n not in sym]
+    if missing:
+        return SDEARLY, [f'not in this build: {", ".join(missing)}']
+    half = lambda v: v.to_bytes(2, 'little').hex()
+    at = lambda n: f'{sym[n]:#x}'
+    setv = (build / 'main.bin').read_bytes()[SDEARLY_SETV - 0x60021020:SDEARLY_SETV - 0x60021020 + 3].hex()
+    sdt = ['cr_sdt'] if 'cr_sdt' in sym else []      # crombach's review: the check's time after switch-on (debug log)
+    spec = [{'name': name, 'pc': 'B', 'stop': ['B+7'], 'max': 200000,
+             'mem': [['B', 'dd'], ['B+1', f"={sym['cr_sdr']:#x}-B"], ['B+5', 'f014'],     # call cr_sdr,[d2,d3,a2,a3],20
+                     ['0x629209c2', '06'], [at('cr_sdl'), '01000000'], [at('cr_sdd'), '00'],
+                     [f'{SECBITS:#x}', half(secbits)], [f'{SDEARLY_SETV:#x}', 'dfa014']],
+             'count': [f'{SDEARLY_SETV:#x}'], 'read': [[at(s), 4] for s in sdt],
+             'restore': [[f'{SECBITS:#x}', half(0x3ff)], [at('cr_sdl'), '00000000'], [at('cr_sdd'), '00'],
+                         [f'{SDEARLY_SETV:#x}', setv]] + [[at(s), '00000000'] for s in sdt]}
+            for name, secbits, _ in SDEARLY_CASES]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return SDEARLY, [res]
+    errors = []
+    for name, secbits, want in SDEARLY_CASES:
+        r = res[name]
+        if r['steps'] >= 200000:
+            errors.append(f'{name}: cr_sdr did not return (out.json)')
+        elif r['count'][0] != want:
+            errors.append(f"{name} (SECBITS {secbits:#x}): the setter called {r['count'][0]} times, want {want}")
+        elif sdt:
+            ms = int.from_bytes(bytes.fromhex(r['mem'][0]), 'little')
+            if (ms == 0) != (want == 0) or ms > 65000:
+                errors.append(f"{name}: the check's time {ms} ms after switch-on (want {'0' if want == 0 else '1..65000'})")
+    return SDEARLY, errors
+
+
+MIXHALF = 'curve-pages-stay-ours-during-the-half-press'
+
+
+def run_mixhalf(emu, build, out, card0):
+    """The Color Mix / curve pages' mark (cv_on) at the GUI state changes (cv_gx, run as the camera's own code): kept at
+    the half-press's own state 0x0104, where the page is still on the screen (cleared there, a redraw showed the camera's
+    curve page: camera, 2026-12-19); off at the state after it and at any other; kept at no change (0)."""
+    d = out / MIXHALF
+    d.mkdir(parents=True, exist_ok=True)
+    sym = elf_symbols(build / 'p.elf')
+    on = f"{sym['cv_on']:#x}"
+    want = {'half-press': (0x0104, 2), 'after it': (0x0008, 0), 'shooting screen': (0x0401, 0), 'no change': (0, 2)}
+    spec = [{'name': n, 'pc': f"{sym['cv_gx']:#x}", 'stop': [f"{sym['gx_map']:#x}"], 'max': 100,
+             'mem': [[on, '02000000']], 'regs': {'d0': f'{st:#x}'}, 'read': [[on, 4]], 'restore': [[on, '00000000']]}
+            for n, (st, _) in want.items()]
+    res = run_ncall(emu, build, d, card0, 's1 wait wait ncall', spec)
+    if isinstance(res, str):
+        return MIXHALF, [res]
+    errors = [f'{n}: gx_map not reached' for n in want if res[n]['steps'] >= 100]
+    for n, (st, v) in want.items():
+        got = int.from_bytes(bytes.fromhex(res[n]['mem'][0]), 'little')
+        if got != v:
+            errors.append(f'{n} (state {st:#06x}): cv_on {got}, not {v}')
+    return MIXHALF, errors
+
+
+DIRECT = {MIXHALF: run_mixhalf, SDEARLY: run_sdearly, AKHALF: run_akhalf, LBL: run_lbl, SUBJ: run_subj, BOXROW: run_boxrow, RAWEDIT: run_rawedit, CROPXMP: run_cropxmp, HVVIEW: run_hvview, WB: run_wb, HL: run_hl, LIVE: run_livelook, LIVETONE: run_livetone, CROPSAVE: run_cropsave, HLYIELD: run_hlyield,
+          PBFILM: run_pbfilm, HLRZPICS: run_hlrzpics, FDDRIVE: run_fddrive,
+          ARTBKT: run_artbkt, GRAINJOB: run_grainjob, PHOTOASPECT: run_photoaspect, PHOTOJOB: run_photojob, FNLEL: run_fnlel, ARRD: run_arrd, SWBW: run_swbw, LVCODE: run_lvcode, HLBW: run_hlbw, GRAINBW: run_grainbw,
+          SWBWPICS: run_swbwpics, CELLOPAQUE: run_cellopaque, XMPFMT: run_xmpfmt, XMPHOOK: run_xmphook,
+          CROPREAD: run_cropread}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('build', type=pathlib.Path)
-    ap.add_argument('--only', nargs='+', choices=sorted([*TESTS, AUDIT, STACKING, HALATION, BORDER, SHADING, SHTAKE, ENGINE, DIAL, VIDEO, GRAINMIX, CROPHIST, CROPPL, CROPQ, GATES, GRAINTILE, SETTLE, *DIRECT, *STATIC]))
-    ap.add_argument('--jobs', type=lambda v: max(1, int(v)), help='sessions side by side (default: from cores and free memory)')
+    ap.add_argument('--only', nargs='+', choices=sorted([*TESTS, AUDIT, STACKING, HALATIONTWO, HALATIONWAIT, HALATIONNOGLOW, HALATIONRADIUS, HALATIONBORDER, HALATIONFLAG, BORDER, ENGINE, DIAL, VIDEO, GRAINMIX, MIXWHEEL, PHOTOCODE, PHOTOSWAP, CROPHIST, CROPPL, CROPQ, GATES, CLARITY, COST, PHOTOCOST, GRAINTILE, SETTLE, *DIRECT, *STATIC]))
+    ap.add_argument('--jobs', type=lambda v: max(1, int(v)), default=DEFAULT_JOBS)
     ap.add_argument('--out', type=pathlib.Path)
     ap.add_argument('--looks', type=pathlib.Path)
     ap.add_argument('--repeat', type=lambda v: max(1, int(v)), default=1, help='runs per test, each in its own subfolder')
     ap.add_argument('--stock', help='official firmware file, for the static:* tests')
+    ap.add_argument('--cold', action='store_true', help='each boot starts its own camera (slower)')
     ap.add_argument('--without', type=pathlib.Path, help='build without the fix: the --only tests must FAIL on it')
     a = ap.parse_args()
     if a.without and not a.only:
@@ -2762,14 +7241,28 @@ def main():
     looks = (a.looks or newest_looks()).resolve()
     make_card(emu, build, looks, card0)
     fixtures = make_fixtures(out, looks)
-    names = a.only or sorted([*TESTS, AUDIT, STACKING, HALATION, BORDER, SHADING, SHTAKE, ENGINE, DIAL, VIDEO, GRAINMIX, CROPHIST, CROPPL, CROPQ, GATES, GRAINTILE, SETTLE, *DIRECT, *STATIC])
+    ib = build / 'CODE.BIN'                                        # Film ISO: the build's code file, one with another
+    if ib.exists():                                                   # firmware's tag, FILMISO.BIN with made-up ISOs
+        d = out / 'fixtures'
+        fixtures['ISOLOCK_BIN'] = ib
+        b = bytearray(ib.read_bytes()); b[-16] ^= 1
+        fixtures['ISOLOCK_OTHER'] = d / 'ISOLOCK_OTHER.BIN'
+        fixtures['ISOLOCK_OTHER'].write_bytes(bytes(b))
+        lk = looks.read_bytes()
+        for k, isos in (('FILMISO_A', {1: 800, 2: 1600}), ('FILMISO_LOW', {1: 80, 2: 100})):
+            fixtures[k] = d / f'{k}.BIN'
+            fixtures[k].write_bytes(mkfilmiso.build(lk, isos))
+        b = bytearray(mkfilmiso.build(lk, {1: 800}))                  # FILM 2's ISO -> 1195 (not a camera value), CRC
+        struct.pack_into('<H', b, 16 + 8 + 4, 1195)                   # fixed: refused for the value alone
+        struct.pack_into('<I', b, 8, zlib.crc32(bytes(b[12:])) & 0xffffffff)
+        fixtures['FILMISO_OUT'] = d / 'FILMISO_OUT.BIN'
+        fixtures['FILMISO_OUT'].write_bytes(bytes(b))
+        fixtures['FILMS_ISO_A'] = d / 'FILMS_ISO_A.BIN'               # FILMISO_A inside FILMS.BIN
+        fixtures['FILMS_ISO_A'].write_bytes(mkfilms.build({'LOOKS.BIN': lk, 'FILMISO.BIN': fixtures['FILMISO_A'].read_bytes()}))
+    names = a.only or sorted([*TESTS, AUDIT, STACKING, HALATIONTWO, HALATIONWAIT, HALATIONNOGLOW, HALATIONRADIUS, HALATIONBORDER, HALATIONFLAG, BORDER, ENGINE, DIAL, VIDEO, GRAINMIX, MIXWHEEL, PHOTOCODE, PHOTOSWAP, CROPHIST, CROPPL, CROPQ, GATES, CLARITY, COST, PHOTOCOST, GRAINTILE, SETTLE, *DIRECT, *STATIC])
     stock = static_check.find_stock(a.stock) if any(n in STATIC for n in names) else None
     runs = [(n, k) for n in names for k in range(1, a.repeat + 1)]
-    auto = a.jobs is None
-    if auto:
-        a.jobs = default_jobs()
-    print(f'{len(names)} tests{f" x {a.repeat}" if a.repeat > 1 else ""} on {build}, results in {out}, '
-          f'{a.jobs} side by side{" (from this machine)" if auto else ""}')
+    print(f'{len(names)} tests{f" x {a.repeat}" if a.repeat > 1 else ""} on {build}, results in {out}')
     def run_dir(k):
         return out / f'run{k}' if a.repeat > 1 else out
     # A first boot that two or more tests share runs once per run folder, and each of those tests starts from its result.
@@ -2778,7 +7271,6 @@ def main():
         if n in TESTS:
             uses.setdefault((k, boot_key(TESTS[n][0])), []).append(n)
     shared_keys = [key for key, ns in uses.items() if len(ns) > 1]
-    shared = {}
     def one(run):
         n, k = run
         d = run_dir(k)
@@ -2789,20 +7281,30 @@ def main():
                 return run_audit(emu, build, d)
             if n == STACKING:
                 return run_stacking(emu, build, d, card0)
-            if n == HALATION:
-                return run_halation(emu, build, d, card0)
+            if n in (HALATIONTWO, HALATIONWAIT):
+                return run_halationtwo(emu, build, d, card0, n)
+            if n == HALATIONRADIUS:
+                return run_halationradius(emu, build, d, card0)
+            if n == HALATIONNOGLOW:
+                return run_halationnoglow(emu, build, d, card0)
+            if n == HALATIONBORDER:
+                return run_halationborder(emu, build, d, card0)
+            if n == HALATIONFLAG:
+                return run_halationflag(build)
             if n == BORDER:
                 return run_border(emu, build, d, card0)
-            if n == SHADING:
-                return run_shading(emu, build, d, card0)
-            if n == SHTAKE:
-                return run_shtake(emu, build, d, card0)
             if n == ENGINE:
                 return run_engine(emu, build, d, card0)
             if n == DIAL:
                 return run_dial(emu, build, d, card0)
             if n == VIDEO:
                 return run_video(emu, build, d, card0)
+            if n == PHOTOCODE:
+                return run_photocode(emu, build, d, card0)
+            if n == PHOTOSWAP:
+                return run_photoswap(emu, build, d, card0)
+            if n == MIXWHEEL:
+                return run_mixwheel(emu, build, d, card0)
             if n == GRAINMIX:
                 return run_grainmix(emu, build, d, card0)
             if n == CROPHIST:
@@ -2813,25 +7315,51 @@ def main():
                 return run_cropq(emu, build, d, card0)
             if n == GATES:
                 return run_gates(emu, build, d, card0)
+            if n == CLARITY:
+                return run_clarity(emu, build, d, card0)
+            if n == COST:
+                return run_cost(emu, build, d, card0)
+            if n == PHOTOCOST:
+                return run_photocost(emu, build, d, card0)
             if n == GRAINTILE:
                 return run_graintile(emu, build, d, card0)
             if n == SETTLE:
                 return run_settle(emu, build, d, card0)
             if n in DIRECT:
                 return DIRECT[n](emu, build, d, card0)
-            first = shared.get((k, boot_key(TESTS[n][0])))
-            return run_test(n, TESTS[n], emu, build, card0, d, first and first.result(), fixtures)
+            raise KeyError(n)
         except static_check.Skip as e:
             return n, [f'could not run: {e}']
         except RUNNER_ERRORS as e:
             return n, [f'runner error: {e}']
-    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        # Shared boots go in first: the pool starts them before any test that waits on one.
-        shared.update((key, pool.submit(run_shared, emu, build, run_dir(key[0]) / 'shared' / str(i),
-                                        TESTS[uses[key][0]][0], card0, fixtures)) for i, key in enumerate(shared_keys))
-        done = list(pool.map(one, runs))
+    done = {}
+    def report(name, errors):
+        done[name] = errors
+        print(f'[{len(done)}/{len(runs)}] {"FAIL" if errors else "pass"} {name[0]}', file=sys.stderr, flush=True)
+    def task(run):
+        def go():
+            report(run, one(run)[1])
+        return go
+    units, first_of = [], {}
+    for i, key in enumerate(shared_keys):
+        boot, d = TESTS[uses[key][0]][0], run_dir(key[0]) / 'shared' / str(i)
+        first_of[key] = warm_pool.Unit(None, lambda _, boot=boot, d=d: shared_steps(d, boot, card0), [boot], bad=lambda r: bool(r[2] or r[3]))
+        units.append(first_of[key])
+    for run in runs:
+        n, k = run
+        if n in TESTS:
+            units.append(warm_pool.Unit(run, lambda first, n=n, k=k: test_steps(TESTS[n], card0, run_dir(k) / n, first), TESTS[n],
+                                        after=first_of.get((k, boot_key(TESTS[n][0])))))
+    syms = {}
+    pool = warm_pool.Pool(units, [task(r) for r in runs if r[0] not in TESTS], a.jobs,
+                          lambda req, launch: run_boot(emu, build, req[3], *req[:3], syms, fixtures, launch),
+                          lambda card, env: warm_pool.Server(DRIVER, emu, build / 'main.bin', card, env, BOOT_TIMEOUT_S, (NODE_HEAP,)),
+                          RUNNER_ERRORS, a.cold, lambda u: u.name and report(u.name, u.result))
+    pool.run()
+    print('starts:', ', '.join(f'{v} {k}' for k, v in pool.stats.items()) or 'none')
     results = {n: [] for n in names}
-    for (n, k), (_, errors) in zip(runs, done):
+    for n, k in runs:
+        errors = done[n, k]
         results[n] += [f'run {k}: {e}' if a.repeat > 1 else e for e in errors]
     failed = 0
     for name, errors in results.items():

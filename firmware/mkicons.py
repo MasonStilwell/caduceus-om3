@@ -5,29 +5,30 @@ are copied.
 - Slider rows (46 x 46, the stock "S" icon's size): the words "Blk" / "Wht" / "A-B" / "G-M" in the place of the
   Sharpness row's "S", so the camera draws its own value ("-2") next to them.
 - Choice rows (100 x 76, the stock "COLOR / 1" cell picture's size): two lines, the setting's short name over its
-  value: "Vignette" Off / On, "Noise" Off / Low / Std / High.
+  value. The Corrections row: an icon (corr_icon).
 Output: OSD type-11 streams, patched into the firmware by build.py (in PICTURES order; ids 0x7f80 + index).
 usage: mkicons.py [--preview PNG]"""
 import argparse
+import os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 
-FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf'
+FONT = os.environ.get('OM3_FONT', '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf')
 W, H = 46, 46                      # slider-row icon
 CW, CH = 100, 76                   # choice-row cell picture
 # (lines, width, height): one line = (text, cap height px, baseline row)
 PICTURES = [
     ([('Blk', 18, 30), ('Wht', 18, 60)], CW, CH), ([], 8, 2), ([], 8, 2), ([], W, H),  # v0.28 the Blacks / Whites grid row's left cell before it is drawn with its values (was the Blk / Wht slider icons); A-B unused (the WB grid row shows the camera's WB± picture); borders b1c: the Border row's icon in G-M's place (border_icon)
-    ([('Vignette', 15, 30), ('Off', 18, 60)], CW, CH), ([('Vignette', 15, 30), ('On', 18, 60)], CW, CH),
-    ([('Noise', 15, 30), ('Off', 18, 60)], CW, CH), ([('Noise', 15, 30), ('Low', 18, 60)], CW, CH),
-    ([('Noise', 15, 30), ('Std', 18, 60)], CW, CH), ([('Noise', 15, 30), ('High', 18, 60)], CW, CH),
+    ([], CW, CH), ([], 82, 62),   # menu-order: the Corrections row's cell for both values (corr_icon); Channel Swap B&W (bw_cell; was "Vignette" On)
+    ([], 8, 2), ([], 8, 2), ([], 8, 2), ([], 8, 2),   # unused (ids IC_N0..N3, the Noise Filter row's cells until menu-order)
     ([('HSL', 26, 44)], 82, 62),   # v0.24 film test 7 (owner): the Color row's cell, stock "Color / Vivid" (82 x 62)
     ([('Glow', 20, 33)], W, H),    # v0.25: the Glow (+) / Clarity (-) slider's icon (owner: named for the + side)
     ([('Halo', 20, 33)], W, H), ([('Bal', 20, 33)], W, H),  # v0.28: the Halation and Tone Balance sliders' icons (Frame Off / On's places)
     ([('Grain', 20, 33)], W, H),   # better grain g2 (id 0x7f78): the Film Grain strength slider's icon (grain_icon)
-    ([], 82, 62), ([], 82, 62), ([], 82, 62), ([], 82, 62),   # Halation Radius (ids IC_RZ0..): its row's left cells (r4: radius_cell, the Grain Size pictures' size)
-    ([], 100, 76), ([], 100, 76), ([], 100, 76), ([], 100, 76),  # r4: its strip cells (ids IC_RZS..; were the words in the camera's font)
+    ([], 82, 62), ([], 82, 62), ([], 82, 62), ([], 82, 62),   # Channel Swap Off / R-G / G-B / R-B (ids IC_RZ0..; Halation Radius's left cells until menu-order)
+    ([], 82, 62), ([], 82, 62), ([], 8, 2), ([], 8, 2),       # Channel Swap GBR / BRG (ids IC_RZS, + 1), then unused (Halation Radius's strip cells until menu-order)
+    ([], 82, 62),                  # the Split toning row's cell (id IC_SP): split_icon
 ]
 STYLE = {10: (0.88, (0.20, 0.40, 0.60))}   # width, coverage thresholds (as the FILM cells, matched to the stock lettering)
 
@@ -349,16 +350,39 @@ def sat_pictures():
     """Film test 8 (owner): the wheel's Saturation page always shows all colours, so its pictures say "Saturation":
     the dial label (70 x 30, in place of the camera's "Color" there; card/mklabels.py, the Extras labels' style) and
     the guide (film test 8: 180 x 50 for "Color Select [INFO]"; film test 11: 175 x 50 for "Color All [INFO]", the
-    Saturation page now showing one colour at a time; card/mkguides.py), and #64's "Sat. All [INFO]" guide for all
-    colours. Returns three palette arrays."""
+    Saturation page now showing one colour at a time; card/mkguides.py). Returns two palette arrays."""
     import sys, pathlib
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'card'))
     import mklabels, mkguides
     lab = np.asarray(mklabels.build('Saturation'), dtype=np.uint8)
     gd = np.asarray(mkguides.build('Saturation'), dtype=np.uint8)   # film test 11: 175 x 50, for the one-colour page
-    gda = np.asarray(mkguides.build('Sat. All'), dtype=np.uint8)  # #64: the same page with all colours
-    assert lab.shape == (30, 70) and gd.shape == gda.shape == (50, 175)
-    return lab, gd, gda
+    assert lab.shape == (30, 70) and gd.shape == (50, 175)
+    return lab, gd
+
+
+def name_hints():
+    """COLOR names: Picture Mode's COLOR row, "Name [INFO]" left of the camera's "Reset [OK Hold]", drawn to match
+    it (rgbpics.name_hint), with no box: on the camera Reset shows none there (owner, 0.42-nh1).
+    Five 370 x 50 pictures for the element that draws Reset's touch plate (columns 190..369): the plate as it is, the
+    plate pressed, our hint alone, our hint with either plate."""
+    import rgbpics
+    def plate(fill):
+        a = np.full((50, 180), 57, dtype=np.uint8)
+        a[2:48, 2:178] = fill
+        for y, x, v in ((0, 0, 0), (0, 1, 0), (1, 0, 0), (0, 2, 56), (2, 0, 56), (2, 2, 58)):
+            for yy in (y, 49 - y):
+                for xx in (x, 179 - x):
+                    a[yy, xx] = v
+        return a
+    gd = rgbpics.name_hint()
+    x = (180 - gd.shape[1]) // 2
+    out = []
+    for hint, fill in ((0, 52), (0, 58), (1, 0), (1, 52), (1, 58)):
+        a = np.zeros((50, 370), dtype=np.uint8)
+        if hint: a[:, x:x + gd.shape[1]] = gd
+        if fill: a[:, 190:] = plate(fill)
+        out.append(a)
+    return out
 
 
 def hsl_labels():
@@ -431,6 +455,24 @@ def bwg_pictures():
             (picture([('Blk/Wht', 20, 32)], 86, 44, 0.92, (0.20, 0.40, 0.60)), 86, 44)]
 
 
+# #127 step 8: the Border row's two ends in the Shading row's layout (56 x 76: the sign at the top, the picture below),
+# the Border row's own icon (border_icon) with a black frame at '-' and a white frame at '+'; the sign in 43 (gray) at
+# that end of the scale, as the camera grays its own. Every index here is opaque, so the band never shows through.
+def band_swatch(plus, at_end):
+    px = np.zeros((76, 56), dtype=np.uint8)
+    fg = 43 if at_end else 10
+    px[14:18, 18:38] = fg
+    if plus:
+        px[6:26, 26:30] = fg
+    px[29:75, 5:51] = border_icon(hill=12) if plus else border_icon(frame=7, line=43, hill=12)
+    return px
+
+
+def band_swatches():
+    """[(pixels, w, h)] in bz_ic order: '-' , '-' at the end, '+', '+' at the end."""
+    return [(band_swatch(p, e), 56, 76) for p, e in ((False, False), (False, True), (True, False), (True, True))]
+
+
 def encode11(px, w, h):
     """OSD type-11 stream; as the stock pictures, no run crosses a row's end."""
     toks, i = [], 0
@@ -450,8 +492,8 @@ def encode11(px, w, h):
 # left column's palette (om-emu, 2026-11-15, a 16 x 16 probe in a cell): 0 clear, 7 black, 10 white, 11 / 12 soft
 # greys, greys 43..60 / 93 / 97..100 / 121 / 124, orange 34 (253,104,0) / 55 / 102 / 17 / 18 (darker), red 122, yellow
 # 123, yellow-green 38, green 40 / 41 / 54, blue 53; no cyan, magenta or purple (those are two colours alternated).
-GREYS = [(10, 254), (98, 235), (99, 198), (46, 178), (11, 170), (97, 147), (43, 115), (44, 90), (12, 85), (58, 77),
-         (100, 64), (51, 60), (59, 45), (45, 40), (60, 33)]
+GREYS = [(10, 254), (98, 235), (99, 198), (46, 178), (11, 170), (97, 147), (43, 115), (44, 90), (12, 85), (51, 60),
+         (45, 40)]              # opaque ones only: 58, 59, 60 and 100 are 60 to 73% opaque, so the picture behind shows
 
 
 def _grey(v):
@@ -480,6 +522,27 @@ def hsl_pie():
                 a = (math.degrees(math.atan2(dy, dx)) + 90 + 15) % 360
                 c = secs[int(a // 30)]
                 px[y, x] = c[(x + y) % len(c)]
+    return px
+
+
+def split_icon():
+    """the Split toning row's cell (82 x 62, as the colour wheel row's): a disc cut on the diagonal, orange (the
+    highlights) upper right, blue (the shadows) lower left, a thin white rim with a dark edge as hsl_pie's"""
+    import math
+    w, h, cx, cy, R = 82, 62, 41, 31, 24
+    px = np.zeros((h, w), dtype=np.uint8)
+    for y in range(h):
+        for x in range(w):
+            dx, dy = x + 0.5 - cx, y + 0.5 - cy
+            r = math.hypot(dx, dy)
+            if r > R + 2:
+                continue
+            if r > R + 0.5:
+                px[y, x] = 7
+            elif r > R - 1.5 or abs(dx + dy) < 1.2:
+                px[y, x] = 10
+            else:
+                px[y, x] = 34 if dy < -dx else 53
     return px
 
 
@@ -514,7 +577,7 @@ def halo_icon():
             if q > 0.75:
                 px[y, x] = 34
             elif q > 0.5:
-                px[y, x] = 55
+                px[y, x] = 102
             elif q > 0.28:
                 px[y, x] = 17
             elif q > 0.1:
@@ -535,21 +598,23 @@ def bal_icon():
     return px
 
 
-def border_icon():
+def border_icon(frame=10, line=7, hill=None):
     """Border (46 x 46, borders b1c; owner: the camera's own Frame picture is too big for this slot): a small photo
     with a white border, the same width all round: white frame 4 px, a grey picture inside (light sky, a darker hill),
-    a 1 px dark line between them and a 2 px dark edge round the outside, as the other icons"""
+    a 1 px dark line between them and a 2 px dark edge round the outside, as the other icons.
+    `frame` and `line` are palette indices for the frame and for the line and outer ring (white and dark by default).
+    `hill` replaces the hill's gray with another index."""
     px = np.zeros((46, 46), dtype=np.uint8)
     x0, x1, y0, y1 = 6, 40, 10, 36                 # the print: 34 x 26
-    px[y0:y1, x0:x1] = 10
+    px[y0:y1, x0:x1] = frame
     ix0, ix1, iy0, iy1 = x0 + 4, x1 - 4, y0 + 4, y1 - 4
-    px[iy0 - 1:iy1 + 1, ix0 - 1:ix1 + 1] = 7       # the line round the picture
+    px[iy0 - 1:iy1 + 1, ix0 - 1:ix1 + 1] = line    # the line round the picture
     px[iy0:iy1, ix0:ix1] = _grey(147)              # sky
     for x in range(ix0, ix1):                      # a hill: rises from the left, falls to the right
         top = iy0 + 7 + abs(x - (ix0 + 16)) // 3
-        px[top:iy1, x] = _grey(77)
+        px[top:iy1, x] = _grey(77) if hill is None else hill
     ring = ndimage.binary_dilation(px > 0, structure=np.ones((3, 3)), iterations=2) & (px == 0)
-    px[ring] = 7
+    px[ring] = line
     return px
 
 
@@ -565,7 +630,7 @@ def grain_icon():
             c = _grey(min(254, max(40, v)))
             r = rng.random()
             if r < 0.03:
-                c = 55                             # orange
+                c = 102                            # orange
             elif r < 0.055:
                 c = 53                             # blue
             elif r < 0.07:
@@ -578,78 +643,90 @@ def grain_icon():
     return px
 
 
-RZ_KINDS = ('Bloom', 'Tight', 'Med', 'Wide')
-RZ_REACH = {'Tight': 3.0, 'Med': 5.5, 'Wide': 9.5}   # the orange ring's width past the light (px at the left patch's scale)
+SWAPS = (('Off', 'RGB'), ('R-G', 'GRB'), ('G-B', 'RBG'), ('R-B', 'BGR'), ('GBR', 'GBR'), ('BRG', 'BRG'))   # swaprow.s sw_perms
+SWAP_COL = {'R': 122, 'G': 40, 'B': 53}
 
 
-def radius_patch(kind, pw, ph, s=1.0):
-    """Halation Radius (r4, owner-approved preview 2026-11-20: "Yes, build them"): a small night patch, pw x ph, in a
-    white 2 px frame with rounded corners, a white light in the middle. Bloom: a soft haze (a larger white centre, pale
-    tones, a dithered warm edge); Tight / Med / Wide: a crisp light with a thin / medium / wide orange ring (the
-    Halation icon's oranges). Drawn from scratch."""
-    import math
-    px = np.full((ph, pw), 10, dtype=np.uint8)
-    px[2:ph - 2, 2:pw - 2] = 7
-    for (y, x) in ((0, 0), (0, pw - 1), (ph - 1, 0), (ph - 1, pw - 1)):
-        px[y, x] = 0
-    cx, cy, core = pw / 2, ph / 2, 2.6 * s
-    for y in range(2, ph - 2):
-        for x in range(2, pw - 2):
-            r = math.hypot(x + 0.5 - cx, y + 0.5 - cy)
-            if r <= core:
-                px[y, x] = 10
-                continue
-            if kind == 'Bloom':
-                if r <= core + 1.2 * s:
-                    c = 10
-                elif r <= core + 2.6 * s:
-                    c = 98
-                elif r <= core + 4.0 * s:
-                    c = 99
-                else:
-                    t = (r - core - 4.0 * s) / (7.5 * s)
-                    if t >= 1.0:
-                        continue
-                    pair = ((46, 34), (34, 55), (55, 17), (17, 18), (18, 7))[min(4, int(t * 5))]
-                    c = pair[(x + y) % 2]
-            else:
-                t = (r - core) / (RZ_REACH[kind] * s)
-                if r <= core + 0.9:
-                    c = 98
-                elif t < 0.45:
-                    c = 34
-                elif t < 0.70:
-                    c = 55
-                elif t < 0.88:
-                    c = 17
-                elif t < 1.0:
-                    c = 18
-                else:
-                    continue
-            px[y, x] = c
-    return px
+def swap_cell(k):
+    """Channel Swap's left cell (menu-order, 82 x 62, as radius_cell's). #159 camera-titles-4 (owner: "make all the swap
+    titles be in the same format/size/text as the other things"): laid out as the camera's own cells beside it ("(icon)
+    ±0": a 34 px icon, its value to the right in the camera's digit size, 23 px tall, om-emu): a small white two-way
+    arrow over three squares, red, green and blue in the order the swap gives the photo's channels; the value's word
+    right of it; a 2 px dark edge round them"""
+    word_, order = SWAPS[k]
+    S = 4
+    im = Image.new('L', (36 * S, 10 * S), 0); d = ImageDraw.Draw(im)
+    xa, xb, y = 2 * S, 34 * S, 5 * S
+    d.rectangle((xa + 5 * S, y - 1 * S, xb - 5 * S, y + 1 * S), fill=255)
+    d.polygon([(xa, y), (xa + 6 * S, y - 4.5 * S), (xa + 6 * S, y + 4.5 * S)], fill=255)
+    d.polygon([(xb, y), (xb - 6 * S, y - 4.5 * S), (xb - 6 * S, y + 4.5 * S)], fill=255)
+    arrow = np.array(im.resize((36, 10), Image.LANCZOS)) > 110
+    icon = np.zeros((62, 82), dtype=np.uint8)
+    icon[17:27, 2:38][arrow] = 10
+    for i, c in enumerate(order):
+        icon[30:41, 4 + 11 * i:4 + 11 * i + 10] = SWAP_COL[c]
+    return channel_cell(word_, icon)
 
 
-def radius_cell(kind, strip=False):
-    """the row's cell, as the camera's Grain Size pictures: left column 82 x 62 (patch 36 x 30, the word cap 19,
-    baseline 54), strip 100 x 76 (patch 42 x 31, cap 23, baseline 64); the word in our lettering with its own 2 px dark
-    edge, as Grain Size's words (r5, owner: "it should match the camera and grain"; r4 put a second ring round the
-    word too, a black box behind it), and a 2 px dark edge round the patch"""
-    w, h, pw, ph, py, cap, base = (100, 76, 42, 31, 5, 23, 64) if strip else (82, 62, 36, 30, 2, 19, 54)
-    px = picture([(kind, cap, base)], w, h, *STYLE.get(10, ()))
-    p = radius_patch(kind, pw, ph, s=pw / 36)
-    x0 = (w - pw) // 2
-    pm = np.zeros(px.shape, bool)
-    pm[py:py + ph, x0:x0 + pw] = p > 0
-    px[pm] = p[p > 0]
-    ring = ndimage.binary_dilation(pm, structure=np.ones((3, 3)), iterations=2) & (px == 0)
+def channel_cell(word_, icon):
+    """a Color Channels cell: `icon` (82 x 62) at the left with a 2 px dark edge, the value's word right of it"""
+    w, h = 82, 62
+    cov = np.zeros((h, w))
+    small, b = word(word_, 23, 40, 0.86)
+    x0, y0 = 41 + (40 - small.shape[1]) // 2, int(round(43 - b))
+    cov[y0:y0 + small.shape[0], x0:x0 + small.shape[1]] = small[:h - y0, :w - x0]
+    px = quant(cov, STYLE[10][1])
+    m = icon > 0
+    px[m] = icon[m]
+    ring = ndimage.binary_dilation(m, structure=np.ones((3, 3)), iterations=2) & ~m & (px == 0)
     px[ring] = 7
     return px
 
 
-CUSTOM = {3: border_icon, 10: hsl_pie, 11: glow_icon, 12: halo_icon, 13: bal_icon, 14: grain_icon}
-CUSTOM.update({15 + i: (lambda k=k: radius_cell(k)) for i, k in enumerate(RZ_KINDS)})            # r4: ids IC_RZ0 + i
-CUSTOM.update({19 + i: (lambda k=k: radius_cell(k, strip=True)) for i, k in enumerate(RZ_KINDS)})  # r4: ids IC_RZS + i
+BW_W = (54, 183, 19)   # swaprow.s SWL_R / SWL_G / SWL_B: black and white's weights out of 256
+
+
+def bw_cell():
+    """Color Channels' black and white cell, laid out as swap_cell's: the three grays that red, green and blue come
+    out as (the weight on linear light, shown with gamma 2.2), centered on "B&W" at their right"""
+    icon = np.zeros((62, 82), dtype=np.uint8)
+    for i, wt in enumerate(BW_W):
+        icon[26:37, 4 + 11 * i:4 + 11 * i + 10] = _grey(round(255 * (wt / 256) ** (1 / 2.2)))
+    return channel_cell('B&W', icon)
+
+
+def corr_icon():
+    """the Corrections row's left cell (menu-order, 100 x 76, both values): a photo's frame, grey: its left half
+    darker to the corners (the vignette) and specked (the noise), its right half clean (both corrected); a 2 px dark edge round
+    it"""
+    w, h, S = CW, CH, 4
+    x0, y0, x1, y1 = 26, 17, 74, 59
+    yy, xx = np.mgrid[0:h, 0:w]
+    rr = np.hypot((xx - 50) / 24, (yy - 38) / 21)
+    px = np.zeros((h, w), dtype=np.uint8)
+    inside = (xx > x0 + 2) & (xx < x1 - 2) & (yy > y0 + 2) & (yy < y1 - 2)
+    px[inside] = 11
+    left = xx < 50                                # the left half as shot, the right half corrected
+    px[inside & left & (rr > 0.9)] = 12
+    px[inside & left & (rr > 1.1)] = 7
+    rng = np.random.default_rng(5)
+    for _ in range(30):
+        x, y = rng.integers(x0 + 6, 49), rng.integers(y0 + 6, y1 - 6)
+        px[y:y + 2, x:x + 2] = (7, 10)[int(rng.integers(2))]
+    im = Image.new('L', (w * S, h * S), 0)
+    ImageDraw.Draw(im).rounded_rectangle((x0 * S, y0 * S, x1 * S, y1 * S), radius=4 * S, outline=255, width=3 * S)
+    frame = np.array(im.resize((w, h), Image.BOX)).astype(float) / 255
+    f = quant(frame)
+    m = (f != 0) & ~inside
+    px[m] = f[m]
+    ring = ndimage.binary_dilation(px > 0, structure=np.ones((3, 3)), iterations=2) & (px == 0) & ~inside
+    px[ring] = 7
+    return px
+
+
+CUSTOM = {3: border_icon, 4: corr_icon, 10: hsl_pie, 11: glow_icon, 12: halo_icon, 13: bal_icon, 14: grain_icon, 23: split_icon}
+CUSTOM.update({k: (lambda i=i: swap_cell(i)) for i, k in enumerate((15, 16, 17, 18, 19, 20))})   # menu-order: ids IC_RZ0 + 0..3, IC_RZS + 0..1
+CUSTOM[5] = bw_cell                                                                  # black and white: id IC_V1
 
 
 def streams():
@@ -667,7 +744,7 @@ if __name__ == '__main__':
     print([len(s) for _, _, s in streams()], 'bytes')
     if a.preview:
         pal = {0: (40, 40, 40), 7: (10, 10, 10), 10: (255, 255, 255), 11: (170, 170, 170), 12: (85, 85, 85),
-               34: (253, 104, 0), 55: (206, 86, 1), 17: (168, 69, 0), 18: (82, 34, 0), 122: (254, 0, 0),
+               34: (253, 104, 0), 102: (204, 84, 0), 17: (168, 69, 0), 18: (82, 34, 0), 122: (254, 0, 0),
                123: (254, 255, 0), 38: (140, 170, 0), 40: (0, 254, 0), 41: (0, 170, 0), 53: (40, 44, 205)}
         pal.update({g: (v, v, v) for g, v in GREYS})
         sheet = Image.new('RGB', (len(PICTURES) * (CW + 10), CH), (40, 40, 40))
@@ -875,7 +952,7 @@ def arrows4_stream():
 # - value pictures as the camera's "AF Stop" (118 x 40): letters filled 13, a 1 px outline 7, a 1 px rim 8 / 9, cap
 #   ~31 px (rows 3..34 filled).
 DIAL_WORDS = ('CRT', 'ART', 'COLOR', 'MONO')
-BOLD = '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf'
+BOLD = os.environ.get('OM3_FONT_BOLD', '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf')
 
 
 def dial_label(txt, cap=28, maxw=74):
@@ -909,12 +986,34 @@ def value_picture(txt, cap=31, maxw=150):
     cov = np.zeros((H, W))
     y0 = int(round(34.5 - b)); h = min(small.shape[0], H - 1 - y0)
     cov[y0:y0 + h, 3:3 + tw] = small[:h, :]
-    fill = cov >= 0.4
+    return value_shade(cov)
+
+
+def value_picture2(top, bottom, cap=21, pitch=25, maxw=158):
+    """The same style on two centred lines, 60 px high, for names too long for one line of a Button Function box (170 x 62;
+    the camera's widest label is 158 px): letters at their natural width, never squeezed, and a little heavier (fill
+    from 0.25) so that the small strokes keep up with the one-line labels beside them."""
+    lines = [word(t, cap, 10 ** 6) for t in (top, bottom)]
+    tw = max(a.shape[1] for a, _ in lines)
+    assert tw <= maxw, (top, bottom, tw)
+    H, W = cap + pitch + 14, tw + 6
+    cov = np.zeros((H, W))
+    for i, (a, b) in enumerate(lines):
+        y0, x0 = int(round(7 + cap + i * pitch - b)), (W - a.shape[1]) // 2
+        part = cov[y0:y0 + a.shape[0], x0:x0 + a.shape[1]]
+        assert part.shape == a.shape, (top, bottom, 'clipped')
+        np.maximum(part, a, out=part)
+    return value_shade(cov, 0.25)
+
+
+def value_shade(cov, lo=0.4):
+    """Ink coverage -> the value-picture style's palette indices (filled from `lo`)."""
+    fill = cov >= lo
     cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)
     o1 = ndimage.binary_dilation(fill, structure=cross) & ~fill
     o2 = ndimage.binary_dilation(fill | o1, structure=cross) & ~(fill | o1)
     o2d = ndimage.binary_dilation(fill | o1, structure=np.ones((3, 3), bool)) & ~(fill | o1 | o2)
-    px = np.zeros((H, W), dtype=np.uint8)
+    px = np.zeros(cov.shape, dtype=np.uint8)
     px[o2d] = 9
     px[o2] = 8
     px[o1] = 7
@@ -974,3 +1073,20 @@ def crop_label_streams():
     out += [(46, 34, encode11(bytes(picture([(t, 24, 28)], 46, 34).flatten()), 46, 34)) for t in CROP_LABELS]
     out += [(160, 48, encode11(bytes(cell_picture(t).flatten()), 160, 48)) for t in CROP_LABELS]
     return out
+
+
+# crop built-in 6: RAW Data Edit's aspect labels, 82 x 62 (as the camera's 476..479 / 2414 there: the strip's 100 x 76
+# labels at 0.82, figures 25 px, baseline row 43).
+def crop_raw_edit_streams():
+    return [(82, 62, encode11(bytes(picture([(t, 25, 43)], 82, 62).flatten()), 82, 62)) for t in CROP_LABELS]
+
+
+PEAK_W, PEAK_H = 74, 34                     # peaking from the menu: the size of the camera's [HDMI] indicator
+
+
+def peak_picture():
+    """"PEAK" for the shooting screen's top row while button peaking is on (firmware/src/peakhooks.s pk_pic): our own
+    lettering in the camera's OSD style (DejaVu Sans Condensed, white fill 10, soft 11 / 12, a 2 px dark edge 7), the
+    size of the [HDMI] indicator, as a type-11 stream. No camera graphics copied."""
+    px = picture([('PEAK', 22, 28)], PEAK_W, PEAK_H, 0.92, (0.20, 0.40, 0.60))
+    return encode11([int(v) for v in px.flatten()], PEAK_W, PEAK_H)

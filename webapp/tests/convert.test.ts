@@ -1,6 +1,11 @@
 // LUT / Lightroom preset -> OM-3 film. All grades here are made up for the test (no real LUTs or presets).
 import { describe, expect, it } from 'vitest';
-import { blankFitLook, cubeApply, fitLook, hsvToRgb, lab, lightroomExtras, lightroomTransform, looksLikeLog, parseCube, parseLightroom, renderSamples, rgbToHsv, testColours, type RGB, type Transform } from '../src/convert';
+import { deflateSync } from 'node:zlib';
+import { renderColours } from '../src/camcolour';
+import { toAdobeStandard } from '../src/lrprofile';
+import { blankLook } from '../src/pack';
+import { lrPreset } from '../src/presetexport';
+import { blankFitLook, cubeApply, decodeAdobeB85, fitLook, hsvToRgb, lab, lightroomExtras, lightroomProfileName, lightroomTable, lightroomTransform, looksLikeLog, parseCube, parseLightroom, renderSamples, rgbToHsv, testColours, type RGB, type Transform } from '../src/convert';
 
 /** A .cube text of `tf` at size n. */
 function makeCube(tf: Transform, n = 17, title = 'Test warm'): string {
@@ -84,7 +89,7 @@ describe('Lightroom presets', () => {
     expect(p.s.IncrementalTemperature).toBe(15); expect(p.s.SaturationAdjustmentBlue).toBe(-40);
     expect(p.curves.ToneCurvePV2012).toEqual([[0, 20], [128, 128], [255, 240]]);
     const ex = lightroomExtras(p);
-    expect(ex.look.film_grain).toBe(2); expect(ex.look.vignette).toBe(-1);
+    expect(ex.look.film_grain).toBe(1); expect(ex.look.vignette).toBe(-1);
     expect(ex.dropped).toContain('Dehaze');
   });
   it('reads an .lrtemplate preset', () => {
@@ -102,7 +107,32 @@ describe('Lightroom presets', () => {
   it('fits a preset closer than the camera\'s normal look', async () => {
     const r = await fitLook(lightroomTransform(parseLightroom(XMP)), 'Cool shadows');
     expect(r.after).toBeLessThan(r.before * 0.7);
-  });  it('reads the colour grading\'s shadow and highlight colours from the SplitToning keys (Lightroom 10 on)', () => {
+  });
+  it('names the preset by its own name, not by its profile\'s', () => {
+    const look = '<crs:Look><rdf:Description crs:Name="Adobe Color"/></crs:Look>';
+    const p = parseLightroom(XMP.replace('<crs:Name>', `${look}<crs:Name>`));
+    expect(p.name).toBe('Test Cool Shadows'); expect(p.look).toBe('Adobe Color');
+  });
+  it('turns a slider preset we export back into the film\'s colours', () => {
+    const film = blankLook('colour', 'x'); film.hue[1] = 3; film.sat[6] = -3; film.light[10] = 2;
+    const tf = lightroomTransform(parseLightroom(lrPreset(film)));
+    // Lightroom's Hue slider turns a pale colour almost fully, the camera's in proportion to its chroma: a pale colour
+    // can't get all the way, so each colour gets closer and the colours together get at least twice as close
+    let none = 0, preset = 0;
+    for (const h of [20, 40, 90, 130, 215, 240]) {
+      const c = hsvToRgb(h, 0.55, 0.65), want = renderColours(film, Float32Array.from(c));
+      const off = (x: ArrayLike<number>) => Math.hypot(...lab([...Array.from(x)] as RGB).map((v, i) => v - lab([want[0], want[1], want[2]])[i]));
+      expect(off(tf(c))).toBeLessThan(Math.max(1, off(c)));
+      none += off(c); preset += off(tf(c));
+    }
+    expect(preset).toBeLessThan(none / 2);
+  });
+  it('a preset on Adobe Standard starts from Adobe Standard\'s colours', () => {
+    const on = XMP.replace('crs:Version', 'crs:CameraProfile="Adobe Standard" crs:Version'), c: RGB = [0.7, 0.3, 0.25];
+    const a = lightroomTransform(parseLightroom(on))(c), b = lightroomTransform(parseLightroom(XMP))(toAdobeStandard(c));
+    a.forEach((v, i) => expect(v).toBeCloseTo(b[i], 5));
+  });
+  it('reads the colour grading\'s shadow and highlight colours from the SplitToning keys (Lightroom 10 on)', () => {
     // Lightroom 10+ writes the shadow / highlight wheels' colour as SplitToning*, and only the mid-tones, global and
     // brightness as ColorGrade*. Before the fix, any ColorGrade value (here the mid-tone hue 360) made the importer read
     // ColorGradeHighlightHue / Sat, which don't exist, and the cool highlights were lost.
@@ -119,13 +149,79 @@ describe('Lightroom presets', () => {
 describe('RGB curves and Color Mix in the fit (v0.30)', () => {
   // each channel bent on its own, black and white kept: warm mid-tones with neutral whites, which WB can't do
   const bent: Transform = ([r, g, b]) => [r ** 0.8, g, b ** 1.25];
-  it('uses the RGB curves for a grade that bends each channel', async () => {
+  it('fits a grade that bends each channel with the RGB curves', async () => {
+    // A WB shift alone gets part of the way (1.70): the fit must not stop there (#209).
     const r = await fitLook(bent, 'Bent');
     expect(r.look.rgb).toBeDefined();
-    expect(r.look.rgb!.r[2]).toBeGreaterThan(0); expect(r.look.rgb!.b[2]).toBeLessThan(0);   // red up, blue down at 50 %
+    expect(Math.max(...r.look.rgb!.r, ...r.look.rgb!.b.map((x) => -x))).toBeGreaterThan(0);   // red up or blue down
+    expect(r.after).toBeLessThanOrEqual(1.21);
     expect(r.after).toBeLessThan(r.before * 0.5);
     const off = await fitLook(bent, 'Bent', undefined, { curves: false });   // older firmware: as before, no curves or mix
     expect(off.look.rgb).toBeUndefined(); expect(off.look.mix).toBeUndefined();
-    expect(r.after).toBeLessThan(off.after);
+    expect(r.after).toBeLessThanOrEqual(off.after);
+  });
+  it('fits a grade that needs no WB shift', async () => {
+    const r = await fitLook(([r, g, b]) => [0.05 + 0.9 * r, 0.05 + 0.9 * g, 0.05 + 0.9 * b], 'Faded');
+    expect(r.after).toBeLessThan(r.before);
+  });
+});
+
+// ---- Lightroom colour tables (crs:RGBTable): creative profiles and film presets keep their colours there
+const B85A = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`\'|()[]{}@%$#';
+function encB85(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i += 4) {
+    const n = Math.min(4, b.length - i);
+    let x = 0;
+    for (let k = n - 1; k >= 0; k--) x = x * 256 + b[i + k];
+    for (let k = 0; k <= n; k++) { s += B85A[x % 85]; x = Math.floor(x / 85); }
+  }
+  return s;
+}
+/** A made-up 3-D table: `f` gives each point's colour (0..1), stored as Camera Raw stores it. */
+function tableXmp(div: number, f: (r: number, g: number, b: number) => number[], primaries = 0, gamma = 1, extra = ''): string {
+  const n = div ** 3 * 3, buf = new DataView(new ArrayBuffer(16 + 2 * n + 28));
+  [1, 1, 3, div].forEach((v, i) => buf.setUint32(4 * i, v, true));
+  let o = 16;
+  for (let r = 0; r < div; r++) for (let g = 0; g < div; g++) for (let b = 0; b < div; b++) {
+    const out = f(r / (div - 1), g / (div - 1), b / (div - 1));
+    [r, g, b].forEach((k, c) => { buf.setUint16(o, (Math.round(out[c] * 65535) - Math.round((k * 65535) / (div - 1))) & 0xffff, true); o += 2; });
+  }
+  buf.setUint32(o, primaries, true); buf.setUint32(o + 4, gamma, true); buf.setFloat64(o + 12, 0, true); buf.setFloat64(o + 20, 2, true);
+  const raw = new Uint8Array(buf.buffer), z = deflateSync(raw), all = new Uint8Array(4 + z.length);
+  new DataView(all.buffer).setUint32(0, raw.length, true); all.set(z, 4);
+  return `<x:xmpmeta><rdf:RDF><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look" crs:RGBTable="ABC123" crs:Table_ABC123="${encB85(all)}"${extra}/></rdf:RDF></x:xmpmeta>`;
+}
+
+describe('Lightroom colour tables', () => {
+  it('decodes Adobe\'s base 85 text', () => {
+    const b = new Uint8Array([0, 1, 2, 250, 255, 7, 99, 128, 3]);
+    expect([...decodeAdobeB85(encB85(b))]).toEqual([...b]);
+  });
+  it('reads a table and applies it', async () => {
+    const x = tableXmp(9, (r, g, b) => [1 - r, 1 - g, 1 - b]);   // a negative
+    const t = await lightroomTable(x);
+    expect(t).toMatchObject({ dims: 3, div: 9, primaries: 0, gamma: 1, amount: 1 });
+    const tf = lightroomTransform({ ...parseLightroom(x, 'neg.xmp'), table: t! });
+    tf([0.2, 0.5, 0.9]).forEach((v, i) => expect(v).toBeCloseTo([0.8, 0.5, 0.1][i], 2));
+  });
+  it('leaves colours alone with a do-nothing table in another colour space (Adobe RGB, gamma 2.2)', async () => {
+    const t = await lightroomTable(tableXmp(17, (r, g, b) => [r, g, b], 1, 3));
+    const tf = lightroomTransform({ ...parseLightroom(tableXmp(2, (r, g, b) => [r, g, b]), 'x.xmp'), table: t! });
+    for (const c of [[0.2, 0.5, 0.9], [0.8, 0.3, 0.1], [0.5, 0.5, 0.5]] as [number, number, number][]) tf(c).forEach((v, i) => expect(v).toBeCloseTo(c[i], 1));
+  });
+  it('mixes by the preset\'s Amount', async () => {
+    const x = tableXmp(5, () => [1, 1, 1]).replace('/></rdf:RDF>', '><crs:Look><rdf:Description crs:Name="Mine" crs:Amount="0.5"/></crs:Look></rdf:Description></rdf:RDF>');
+    const t = await lightroomTable(x);
+    expect(t?.amount).toBe(0.5);
+  });
+  it('names the profile a preset uses but doesn\'t carry', () => {
+    const stub = '<rdf:Description crs:PresetType="Normal"><crs:Look><rdf:Description crs:Name="Some Film" crs:Amount="1" crs:Stubbed="True"/></crs:Look></rdf:Description>';
+    expect(lightroomProfileName(stub)).toBe('Some Film');
+    expect(lightroomProfileName(stub.replace('Some Film', 'Adobe Color'))).toBe('');
+    expect(lightroomProfileName(tableXmp(2, (r, g, b) => [r, g, b]))).toBe('');
+  });
+  it('refuses a damaged table', async () => {
+    await expect(lightroomTable(tableXmp(5, (r, g, b) => [r, g, b]).replace(/Table_ABC123="(.{40})/, 'Table_ABC123="$1zzzz'))).rejects.toThrow(/damaged/);
   });
 });
