@@ -28,7 +28,9 @@ python3 astro/build_astro.py --base "$OM3_STOCK" --src astro/src/probe0.s --id a
 for t in astro/test/test_*.py; do python3 $t; done
 ```
 
-All tests take about 20 minutes. The build is `~/om3-work/astro-p0/E1479999.BIN`. It contains OM's firmware: never commit or
+All tests take about 20 minutes. The checks of `startrack.py` against astropy skip themselves unless astropy is installed
+(`python3 -m venv ~/om3-work/astro-venv`, then `pip install astropy numpy` in it, and run those two test files with its
+Python). The build is `~/om3-work/astro-p0/E1479999.BIN`. It contains OM's firmware: never commit or
 share it.
 
 ## On the camera
