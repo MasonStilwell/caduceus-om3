@@ -1,8 +1,8 @@
 # In-camera star tracker for the OM-3: first spec (workspace, IS research, sensor-drift probe)
 
 Original design approved 2026-12-02. Revised 2026-12-02 after camera-risk review. In-camera foreground blend, combined-build plan and prior-art research added
-2026-12-02.
-Nothing built or camera-tested.
+2026-12-02. Memory plan rewritten 2026-12-29 against Caduceus v0.42.1 (Section 1).
+Nothing camera-tested. Build and research status is in `astro/README.md` and `astro/NOTES.md`.
 
 ## Goal
 
@@ -123,8 +123,9 @@ astro/
                      reuses firmware/oe_container.py (parse / encode); asserts BASE's SHA-256 against a list of
                      known bases; its own HOOKS table with BASE's bytes checked at each site; refuses to build if
                      a hook site or address range is already used in BASE
-  src/astro.ld       linker script: code at 0x6102f000..0x6103f000 (the top 64 KiB of section 6's GX4-proven
-                     reserve); sets the loader's end word 0x60045e9c to at least 0x6103f000, never lower
+  src/astro.ld       linker script: code at 0x60ab8000..0x60ac8000 (64 KiB inside section 4's GX5-proven gap).
+                     build_astro.py raises section 4's loaded-end word 0x60045e94 to the 2 KiB page after the
+                     last byte used, never past 0x60ac8000 and never below BASE's own value
   src/probe*.s       one source file per probe
   src/alog.s         small card log -> OM3MOD/ASTRO.TXT, using the camera-proven file calls in research/NOTES.md
                      (fopen 0x608d4d22, fwrite 0x608d4da9, fclose 0x608d4d2b)
@@ -133,12 +134,26 @@ astro/
   test/              the tracker's own emulator tests
 ```
 
-- **One address in both builds.** 0x6102f000..0x6103f000 is camera-proven space: the GX4 probe loaded section 6 to
-  0x6103f000 and kept it intact through photos, RAW+JPEG and grain bursts, and 4K video (research/NOTES.md,
-  2026-11-12). Caduceus places `.ext15` in 0x6101d000..0x6103f000 and fills it from the bottom (under 1 KB used
-  as of its notes). Taking the top 64 KiB leaves upstream the most room and gives a later request to reserve it a
-  definite size. If a new Caduceus release reaches the range, `build_astro.py` refuses and the range is renegotiated.
-  The old plan, 0x60f49800, is Caduceus's `.ext11` and would collide in a combined build.
+- **One address in both builds.** The tracker lives at 0x60ab8000..0x60ac8000, in the gap after section 4
+  (0x60a8f800..0x60ad8000). Upstream's GX5 probe loaded that gap to 0x60ad8000 on a real camera (2026-11-27, one
+  camera session, recorded in `research/notes/2026-11-27-framing-lines-104-cross-and-ticks-in-the.md`), and
+  released Caduceus builds have run code from its bottom since v0.41.
+  - *Room below:* Caduceus fills the gap from the bottom (`.ext16`). v0.41 used it to 0x60a9fc80, v0.42.1 to
+    0x60aa6580 (loaded to 0x60aa6800). That leaves it 70 KiB before it meets the tracker, against 27 KB of growth
+    from v0.41 to v0.42. If a release reaches the range, `build_astro.py` refuses and the range is renegotiated.
+  - *Cost at switch-on:* everything up to the end word is copied before the GUI's section, and that copy delays the
+    first viewfinder picture. Upstream's probe s6load-1 (stock plus 982 KiB, camera) gave a black viewfinder at
+    switch-on. s6load-2 (plus 590 KiB, camera) gave about half a second. Switching off inside that window can
+    start upstream's #124 boot loop. So the end word covers only what is used. With 16 KiB of code, a probe build
+    copies 178 KiB more than stock, and a combined build 86 KiB more than v0.42.1. Keep both small, and time
+    switch-on to the first picture against stock in P0.
+  - *Rejected, 0x6102f000..0x6103f000 (the 2026-12-02 plan):* since v0.41-beta5 Caduceus uses that RAM as scratch
+    space that is not loaded (Halation Radius's work area, diagram row tables, live-tone data, and the SD card
+    build's records at 0x6103ef00). A combined build would overwrite the tracker during a Halation photo. Loading
+    section 6 to 0x6103f000 is also exactly what s6load-1 did.
+  - *Rejected, 0x60f49800 (the first plan):* it is Caduceus's `.ext11`.
+- **Firmware build only.** Combined builds start from the release's firmware build. The SD card build loads its code
+  after start-up and checks its own memory windows, so it needs separate work.
 - **Shared hook sites.** In a combined build, a site Caduceus already hooks is chained rather than overwritten.
   `build_astro.py` reads Caduceus's call from BASE, points the site at the tracker's handler and has that handler
   call Caduceus's handler before its own work. The half-press call at 0x60415216 is such a site: P0 uses it, and
